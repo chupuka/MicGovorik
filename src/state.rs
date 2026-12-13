@@ -351,7 +351,7 @@ fn clamp_f(v: f32, lo: f32, hi: f32, def: f32) -> f32 { if v.is_finite() { v.cla
 
 impl Config {
     pub fn sanitized(mut self) -> Self {
-        self.input_gain_db = clamp_f(self.input_gain_db, -12.0, 36.0, 0.0);
+        self.input_gain_db = clamp_f(self.input_gain_db, -24.0, 36.0, 0.0);
         self.noise_mix = clamp_f(self.noise_mix, 0.0, 1.0, 1.0);
         self.hp_freq = clamp_f(self.hp_freq, 40.0, 160.0, 80.0);
         self.agc_target_db = clamp_f(self.agc_target_db, -24.0, -6.0, -14.0);
@@ -569,6 +569,16 @@ pub struct Meters {
     pub in_fill_samples: AtomicU32,
     pub raw_input_peak: AtomicU32,
     pub raw_input_rms_db: AtomicU32,
+    pub calib_command: AtomicU32,
+    pub calib_status: AtomicU32,
+    pub calib_error: AtomicU32,
+    pub calib_input_gain_db: AtomicU32,
+    pub calib_gate_open_db: AtomicU32,
+    pub calib_gate_close_db: AtomicU32,
+    pub calib_noise_mix: AtomicU32,
+    pub calib_agc_target_db: AtomicU32,
+    pub calib_snr_db: AtomicU32,
+    pub calib_noise_p90: AtomicU32,
 }
 
 impl Meters {
@@ -587,6 +597,16 @@ impl Meters {
             in_fill_samples: AtomicU32::new(0),
             raw_input_peak: AtomicU32::new(0),
             raw_input_rms_db: AtomicU32::new(0),
+            calib_command: AtomicU32::new(0),
+            calib_status: AtomicU32::new(0),
+            calib_error: AtomicU32::new(0),
+            calib_input_gain_db: AtomicU32::new(0),
+            calib_gate_open_db: AtomicU32::new(0),
+            calib_gate_close_db: AtomicU32::new(0),
+            calib_noise_mix: AtomicU32::new(0),
+            calib_agc_target_db: AtomicU32::new(0),
+            calib_snr_db: AtomicU32::new(0),
+            calib_noise_p90: AtomicU32::new(0),
         }
     }
 
@@ -607,6 +627,24 @@ impl Meters {
     pub fn dsp_load_percent(&self) -> f32 { self.dsp_load_permille.load(Ordering::Relaxed) as f32 / 10.0 }
 
     pub fn in_fill_samples(&self) -> u32 { self.in_fill_samples.load(Ordering::Relaxed) }
+
+    pub fn calib_status(&self) -> u32 { self.calib_status.load(Ordering::Relaxed) }
+
+    pub fn calib_error(&self) -> u32 { self.calib_error.load(Ordering::Relaxed) }
+
+    pub fn calib_input_gain_db(&self) -> f32 { load_f32(&self.calib_input_gain_db) }
+
+    pub fn calib_gate_open_db(&self) -> f32 { load_f32(&self.calib_gate_open_db) }
+
+    pub fn calib_gate_close_db(&self) -> f32 { load_f32(&self.calib_gate_close_db) }
+
+    pub fn calib_noise_mix(&self) -> f32 { load_f32(&self.calib_noise_mix) }
+
+    pub fn calib_agc_target_db(&self) -> f32 { load_f32(&self.calib_agc_target_db) }
+
+    pub fn calib_snr_db(&self) -> f32 { load_f32(&self.calib_snr_db) }
+
+    pub fn calib_noise_p90(&self) -> f32 { load_f32(&self.calib_noise_p90) }
 
     pub fn raw_input_peak(&self) -> f32 { load_f32(&self.raw_input_peak) }
 

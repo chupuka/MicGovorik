@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod audio;
+mod calibration;
 mod soundpad;
 mod dsp;
 mod state;

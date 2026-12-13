@@ -8,7 +8,7 @@ use ringbuf::{HeapCons, HeapProd, HeapRb};
 use rubato::audioadapter::{Adapter, AdapterMut};
 use rubato::audioadapter_buffers::owned::InterleavedOwned;
 use rubato::{Adjustable, Async, FixedAsync, Resampler, SincInterpolationParameters, WindowFunction};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -19,6 +19,7 @@ const MON_CAPACITY: usize = RING_CAPACITY;
 const UI_CAPACITY: usize = 8192;
 pub const RING_CAPACITY: usize = 16384;
 pub const TARGET_FILL: usize = 3840;
+const PROBE_CAPACITY: usize = 524_288;
 const DAW_BLOCK: usize = 480;
 const STAGE_CAPACITY: usize = 16384;
 const CALLBACK_CHUNK: usize = 4096;
@@ -79,7 +80,7 @@ fn find_main_output_device(host: &cpal::Host, name: Option<&str>) -> Option<cpal
 fn find_monitor_output_device(host: &cpal::Host, name: Option<&str>) -> Option<cpal::Device> {
     match name {
         Some(want) => host.output_devices().ok().and_then(|devices| find_named(devices, want)),
-        None => host.default_output_device(),
+        None => None,
     }
 }
 
@@ -535,7 +536,7 @@ impl OutputResampler {
 
 macro_rules! build_input {
     ($name:ident, $sample:ty, $conv:expr) => {
-fn $name(dev: &cpal::Device, cfg: StreamConfig, mut prod: HeapProd<f32>, mut prod_ui: HeapProd<f32>, err_flag: Arc<AtomicBool>, meters: Arc<Meters>) -> Result<cpal::Stream, String> {
+fn $name(dev: &cpal::Device, cfg: StreamConfig, mut prod: HeapProd<f32>, mut prod_ui: HeapProd<f32>, err_flag: Arc<AtomicBool>, meters: Arc<Meters>, mut probe_prod: Option<HeapProd<f32>>) -> Result<cpal::Stream, String> {
     let channels = cfg.channels.max(1) as usize;
     let conv = $conv;
     let mut resampler = if cfg.sample_rate == SAMPLE_RATE {
@@ -551,6 +552,10 @@ fn $name(dev: &cpal::Device, cfg: StreamConfig, mut prod: HeapProd<f32>, mut pro
     let meters_data = meters.clone();
     dev.build_input_stream::<$sample, _, _>(cfg, move |data, _info| {
         guard.ensure();
+        if data.len() % channels != 0 {
+            err_data.store(true, Ordering::Relaxed);
+            return;
+        }
         let frames = data.len() / channels;
         let mut scratch = [0.0f32; 256];
         let mut done = 0usize;
@@ -559,17 +564,19 @@ fn $name(dev: &cpal::Device, cfg: StreamConfig, mut prod: HeapProd<f32>, mut pro
         let mut raw_count = 0.0f64;
         while done < frames {
             let chunk = (frames - done).min(256);
-            for i in 0..chunk {
-                let base = (done + i) * channels;
+            for (i, frame) in data[(done * channels)..].chunks_exact(channels).take(chunk).enumerate() {
                 let mut sum = 0.0f32;
-                for c in 0..channels {
-                    sum += conv(data[base + c]);
+                for &sample in frame {
+                    sum += conv(sample);
                 }
                 scratch[i] = sum / (channels as f32);
                 let raw = scratch[i];
                 raw_peak = raw_peak.max(raw.abs());
                 raw_power += f64::from(raw) * f64::from(raw);
                 raw_count += 1.0;
+            }
+            if let Some(pp) = probe_prod.as_mut() {
+                let _ = pp.push_slice(&scratch[..chunk]);
             }
             if let Some(res) = resampler.as_mut() {
                 res.process(&scratch[..chunk], &mut prod, &err_data);
@@ -728,7 +735,7 @@ impl DawCore {
         }
         let main_peak = self.main_mix.iter().fold(0.0f32, |acc, &s| acc.max(s.abs()));
         meters.output_peak.store(main_peak.to_bits(), Ordering::Relaxed);
-        if monitor_routed {
+        if monitor_routed && (voice_monitor || pad_monitor) {
             self.monitor_limiter.process_block(&mut self.monitor_mix);
             if !push_block(prod_mon, &self.monitor_mix) {
                 meters.dropped_monitor_blocks.fetch_add(1, Ordering::Relaxed);
@@ -849,6 +856,15 @@ pub struct AudioEngine {
     ui_out_cons: Option<HeapCons<f32>>,
     out_sink_cons: Option<HeapCons<f32>>,
     mon_sink_cons: Option<HeapCons<f32>>,
+    probe_prod: Option<HeapProd<f32>>,
+    probe_cons: Option<HeapCons<f32>>,
+    probe_cons_rx: Option<std::sync::mpsc::Receiver<(HeapCons<f32>, f32, u32, u32, bool)>>,
+    pub probe_active_flag: Arc<AtomicBool>,
+    pub probe_done_flag: Arc<AtomicBool>,
+    pub probe_error_flag: Arc<AtomicBool>,
+    pub probe_modulation_db: AtomicU32,
+    pub probe_empty_frames: AtomicU32,
+    pub probe_total_frames: AtomicU32,
     pub status: String,
     pub last_error: String,
 }
@@ -872,6 +888,15 @@ impl AudioEngine {
             ui_out_cons: None,
             out_sink_cons: None,
             mon_sink_cons: None,
+            probe_prod: None,
+            probe_cons: None,
+            probe_cons_rx: None,
+            probe_active_flag: Arc::new(AtomicBool::new(false)),
+            probe_done_flag: Arc::new(AtomicBool::new(false)),
+            probe_error_flag: Arc::new(AtomicBool::new(false)),
+            probe_modulation_db: AtomicU32::new(0),
+            probe_empty_frames: AtomicU32::new(0),
+            probe_total_frames: AtomicU32::new(0),
             status: String::from("Движок остановлен"),
             last_error: String::new(),
         }
@@ -900,6 +925,13 @@ impl AudioEngine {
             (Some(a), Some(b)) => same_endpoint(a, b),
             _ => false,
         };
+        if !self.probe_active_flag.load(Ordering::Relaxed) && self.probe_cons.is_none() && self.probe_cons_rx.is_none() {
+            let probe_rb = HeapRb::<f32>::new(PROBE_CAPACITY);
+            let (probe_prod_new, probe_cons_new) = probe_rb.split();
+            self.probe_prod = Some(probe_prod_new);
+            self.probe_cons = Some(probe_cons_new);
+        }
+        let mut probe_take = self.probe_prod.take();
         let mut in_stream: Option<cpal::Stream> = None;
         let mut cons_in: Option<HeapCons<f32>> = None;
         let mut in_rate: u32 = SAMPLE_RATE;
@@ -914,8 +946,8 @@ impl AudioEngine {
                     let ui_rb = HeapRb::<f32>::new(UI_CAPACITY);
                     let (prod_ui_in, cons_ui_candidate) = ui_rb.split();
                     let built = match fmt {
-                        SampleFormat::F32 => build_input_f32(&dev, cfg, prod_in, prod_ui_in, self.in_error.clone(), self.meters.clone()),
-                        SampleFormat::I16 => build_input_i16(&dev, cfg, prod_in, prod_ui_in, self.in_error.clone(), self.meters.clone()),
+                        SampleFormat::F32 => build_input_f32(&dev, cfg, prod_in, prod_ui_in, self.in_error.clone(), self.meters.clone(), probe_take.take()),
+                        SampleFormat::I16 => build_input_i16(&dev, cfg, prod_in, prod_ui_in, self.in_error.clone(), self.meters.clone(), probe_take.take()),
                         _ => Err(String::from("неподдерживаемый формат")),
                     };
                     match built {
@@ -932,18 +964,23 @@ impl AudioEngine {
                     }
                 }
                 if in_stream.is_none() {
+                    self.probe_cons = None;
                     self.ui_in_cons = None;
                     errors.push(format!("Вход «{in_desc}»: {last_err}"));
                 }
             }
             None => errors.push(String::from("Вход: устройство не найдено")),
         }
+        let monitor_wanted = self.shared.monitor_enabled.load(Ordering::Relaxed)
+            || self.pad_control.as_ref().map(|c| c.pad_monitor()).unwrap_or(false);
         let mon_drift = Arc::new(AtomicBool::new(true));
         let mut mon_stream: Option<cpal::Stream> = None;
         let mut prod_mon: Option<HeapProd<f32>> = None;
         let mut mon_note = String::new();
         if same_ep {
             mon_note = format!(" · прослушка отдельно невозможна: тот же endpoint «{main_desc}»");
+        } else if !monitor_wanted {
+            mon_note = String::from(" · прослушка выключена");
         } else {
             match mon_dev {
                 Some(mdev) => {
@@ -1099,6 +1136,7 @@ impl AudioEngine {
     }
 
     fn stop_inner(&mut self) {
+        self.probe_prod = None;
         self.streams.clear();
         if let Some(control) = &self.pad_control {
             control.detach();
@@ -1111,6 +1149,169 @@ impl AudioEngine {
         self.in_ok = false;
         self.out_ok = false;
         self.mon_ok = false;
+    }
+
+    pub fn probe_active(&self) -> bool {
+        self.probe_active_flag.load(Ordering::Relaxed)
+    }
+
+    pub fn probe_done(&self) -> bool {
+        self.probe_done_flag.load(Ordering::Relaxed)
+    }
+
+    pub fn probe_error(&self) -> bool {
+        self.probe_error_flag.load(Ordering::Relaxed)
+    }
+
+    pub fn probe_modulation_db(&self) -> f32 {
+        f32::from_bits(self.probe_modulation_db.load(Ordering::Relaxed))
+    }
+
+    pub fn probe_empty_frames(&self) -> u32 {
+        self.probe_empty_frames.load(Ordering::Relaxed)
+    }
+
+    pub fn probe_total_frames(&self) -> u32 {
+        self.probe_total_frames.load(Ordering::Relaxed)
+    }
+
+    pub fn poll_probe(&mut self) {
+        if let Some(rx) = &self.probe_cons_rx {
+            match rx.try_recv() {
+                Ok((cons, modulation_db, empty_frames, total_frames, ok)) => {
+                    self.probe_cons = Some(cons);
+                    self.probe_cons_rx = None;
+                    self.probe_modulation_db.store(modulation_db.to_bits(), Ordering::Relaxed);
+                    self.probe_empty_frames.store(empty_frames, Ordering::Relaxed);
+                    self.probe_total_frames.store(total_frames, Ordering::Relaxed);
+                    self.probe_error_flag.store(!ok, Ordering::Relaxed);
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.probe_cons_rx = None;
+                }
+                Err(_) => {}
+            }
+        }
+    }
+
+    pub fn start_probe(&mut self) {
+        self.poll_probe();
+        if self.probe_active_flag.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        self.probe_done_flag.store(false, Ordering::Relaxed);
+        self.probe_error_flag.store(false, Ordering::Relaxed);
+        self.probe_modulation_db.store(0.0f32.to_bits(), Ordering::Relaxed);
+        self.probe_empty_frames.store(0, Ordering::Relaxed);
+        self.probe_total_frames.store(0, Ordering::Relaxed);
+        let Some(mut cons) = self.probe_cons.take() else {
+            self.probe_active_flag.store(false, Ordering::Relaxed);
+            self.probe_error_flag.store(true, Ordering::Relaxed);
+            self.probe_done_flag.store(true, Ordering::Relaxed);
+            return;
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.probe_cons_rx = Some(rx);
+        let active = self.probe_active_flag.clone();
+        let done = self.probe_done_flag.clone();
+        let error = self.probe_error_flag.clone();
+        let rate = self.ui_input_rate.max(8000);
+        std::thread::spawn(move || {
+            use std::io::Write;
+            let mut scratch = [0.0f32; 1024];
+            while cons.pop_slice(&mut scratch) > 0 {}
+            let target = (rate as usize) * 5;
+            let mut buf: Vec<f32> = Vec::with_capacity(target);
+            let started = Instant::now();
+            while buf.len() < target {
+                let n = cons.pop_slice(&mut scratch);
+                if n > 0 {
+                    let take = n.min(target - buf.len());
+                    buf.extend_from_slice(&scratch[..take]);
+                } else if started.elapsed() >= std::time::Duration::from_secs(5) {
+                    break;
+                } else {
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+            }
+            buf.truncate(target);
+            let frame_len = ((rate / 100).max(1)) as usize;
+            let mut levels: Vec<f64> = Vec::new();
+            let mut empty_frames = 0u32;
+            for frame in buf.chunks(frame_len) {
+                let mut power = 0.0f64;
+                for &s in frame {
+                    power += f64::from(s) * f64::from(s);
+                }
+                let rms_db = 10.0 * (power / frame.len().max(1) as f64).max(1.0e-12).log10();
+                if rms_db < -90.0 {
+                    empty_frames += 1;
+                }
+                levels.push(rms_db);
+            }
+            let total_frames = levels.len() as u32;
+            let mut modulation_db = 0.0f64;
+            if levels.len() >= 10 {
+                let mean: f64 = levels.iter().sum::<f64>() / levels.len() as f64;
+                let mut re = 0.0f64;
+                let mut im = 0.0f64;
+                for (k, &level) in levels.iter().enumerate() {
+                    let angle = std::f64::consts::TAU * 2.0 * k as f64 / 100.0;
+                    re += (level - mean) * angle.cos();
+                    im -= (level - mean) * angle.sin();
+                }
+                modulation_db = 2.0 * re.hypot(im) / levels.len() as f64;
+            }
+            let mut ok = true;
+            if let Some(dir) = crate::state::sounds_dir_path().parent().map(|p| p.to_path_buf()) {
+                if std::fs::create_dir_all(&dir).is_ok() {
+                    let path = dir.join("capture_probe.wav");
+                    match std::fs::File::create(&path) {
+                        Ok(file) => {
+                            let mut writer = std::io::BufWriter::new(file);
+                            let data_bytes = (buf.len() * 4) as u32;
+                            let mut header = [0u8; 44];
+                            header[0..4].copy_from_slice(b"RIFF");
+                            header[4..8].copy_from_slice(&(36 + data_bytes).to_le_bytes());
+                            header[8..12].copy_from_slice(b"WAVE");
+                            header[12..16].copy_from_slice(b"fmt ");
+                            header[16..20].copy_from_slice(&16u32.to_le_bytes());
+                            header[20..22].copy_from_slice(&3u16.to_le_bytes());
+                            header[22..24].copy_from_slice(&1u16.to_le_bytes());
+                            header[24..28].copy_from_slice(&rate.to_le_bytes());
+                            header[28..32].copy_from_slice(&(rate * 4).to_le_bytes());
+                            header[32..34].copy_from_slice(&4u16.to_le_bytes());
+                            header[34..36].copy_from_slice(&32u16.to_le_bytes());
+                            header[36..40].copy_from_slice(b"data");
+                            header[40..44].copy_from_slice(&data_bytes.to_le_bytes());
+                            if writer.write_all(&header).is_err() {
+                                ok = false;
+                            }
+                            for &s in &buf {
+                                if writer.write_all(&s.to_le_bytes()).is_err() {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                            if writer.flush().is_err() {
+                                ok = false;
+                            }
+                        }
+                        Err(_) => {
+                            ok = false;
+                        }
+                    }
+                } else {
+                    ok = false;
+                }
+            } else {
+                ok = false;
+            }
+            let _ = tx.send((cons, modulation_db as f32, empty_frames, total_frames, ok));
+            error.store(!ok, Ordering::Relaxed);
+            active.store(false, Ordering::Relaxed);
+            done.store(true, Ordering::Relaxed);
+        });
     }
 
     pub fn set_pad_control(&mut self, control: Arc<PadControl>) {

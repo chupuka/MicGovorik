@@ -3,6 +3,7 @@ use crate::state::{
     Meters, SharedParams, DEFAULT_BANDS, SAMPLE_RATE,
 };
 use biquad::{Biquad, Coefficients, DirectForm1, Hertz, Type, Q_BUTTERWORTH_F32};
+use crate::calibration::CalibrationSession;
 use nnnoiseless::DenoiseState;
 use std::sync::atomic::Ordering;
 
@@ -215,7 +216,7 @@ impl NoiseMix {
             self.agc_db = 0.0;
         }
         let open_db = vp.open_db.clamp(-70.0, -10.0);
-        let close_db = open_db - 8.0;
+        let close_db = open_db - 6.0;
         let gate_attack = 1.0 - (-(1.0_f32 / 48_000.0) / 0.005_f32).exp();
         let gate_release = 1.0 - (-(1.0_f32 / 48_000.0) / 0.060_f32).exp();
         let agc_down = 1.0 - (-0.010_f32 / 0.080_f32).exp();
@@ -692,6 +693,8 @@ impl BrickwallLimiter {
 pub struct Processor {
     rn: NoiseMix,
     hp: Band,
+    calib_hp: Band,
+    calib: Option<CalibrationSession>,
     eq: Equalizer,
     comp: Compressor,
     pitch: PitchShifter,
@@ -706,6 +709,8 @@ impl Processor {
         Self {
             rn: NoiseMix::new(),
             hp: Band::new(),
+            calib_hp: Band::new(),
+            calib: None,
             eq: Equalizer::new(),
             comp: Compressor::new(),
             pitch: PitchShifter::new(),
@@ -738,6 +743,18 @@ impl Processor {
             return;
         }
         self.hp.update(BandKind::HighPass, p.hp_enabled, p.hp_freq, 0.0, Q_BUTTERWORTH_F32);
+        self.calib_hp.update(BandKind::HighPass, p.hp_enabled, p.hp_freq, 0.0, Q_BUTTERWORTH_F32);
+        let calib_cmd = meters.calib_command.load(Ordering::Relaxed);
+        if calib_cmd == 1 {
+            self.calib = Some(CalibrationSession::new());
+            meters.calib_command.store(0, Ordering::Relaxed);
+            meters.calib_status.store(1, Ordering::Relaxed);
+            meters.calib_error.store(0, Ordering::Relaxed);
+        } else if calib_cmd == 2 {
+            self.calib = None;
+            meters.calib_command.store(0, Ordering::Relaxed);
+            meters.calib_status.store(0, Ordering::Relaxed);
+        }
         let in_gain = db_to_linear(p.input_gain_db);
         let comp_atk = time_coeff(p.comp_attack_ms);
         let comp_rel = time_coeff(p.comp_release_ms);
@@ -763,6 +780,43 @@ impl Processor {
             for i in 0..RN_FRAME {
                 in_peak = in_peak.max(c_in[i].abs());
                 chunk_in[i] = c_in[i] * in_gain;
+            }
+            if self.calib.is_some() {
+                let mut calib_power = 0.0f64;
+                let mut calib_peak = 0.0f32;
+                for i in 0..RN_FRAME {
+                    let mut v = c_in[i];
+                    if p.hp_enabled {
+                        v = self.calib_hp.filter.run(v);
+                    }
+                    calib_power += f64::from(v) * f64::from(v);
+                    calib_peak = calib_peak.max(v.abs());
+                }
+                let calib_rms_db = 10.0 * (calib_power / RN_FRAME as f64).max(1.0e-12).log10();
+                let outcome = self.calib.as_mut().unwrap().push_frame(calib_rms_db, f64::from(calib_peak));
+                match outcome {
+                    Some(Ok(result)) => {
+                        self.calib = None;
+                        meters.calib_input_gain_db.store((result.input_gain_db as f32).to_bits(), Ordering::Relaxed);
+                        meters.calib_gate_open_db.store((result.gate_open_db as f32).to_bits(), Ordering::Relaxed);
+                        meters.calib_gate_close_db.store((result.gate_close_db as f32).to_bits(), Ordering::Relaxed);
+                        meters.calib_noise_mix.store((result.noise_mix as f32).to_bits(), Ordering::Relaxed);
+                        meters.calib_agc_target_db.store((result.agc_target_db as f32).to_bits(), Ordering::Relaxed);
+                        meters.calib_snr_db.store((result.snr_db as f32).to_bits(), Ordering::Relaxed);
+                        meters.calib_noise_p90.store((result.noise_p90 as f32).to_bits(), Ordering::Relaxed);
+                        meters.calib_error.store(0, Ordering::Relaxed);
+                        meters.calib_status.store(3, Ordering::Relaxed);
+                    }
+                    Some(Err(err)) => {
+                        self.calib = None;
+                        meters.calib_error.store(err.code(), Ordering::Relaxed);
+                        meters.calib_status.store(4, Ordering::Relaxed);
+                    }
+                    None => {
+                        let phase = self.calib.as_ref().unwrap().phase();
+                        meters.calib_status.store(phase, Ordering::Relaxed);
+                    }
+                }
             }
             self.rn.process_frame(&mut chunk_in, &vp);
             if self.prev_gate_open && !self.rn.gate_open && p.radio_enabled && p.radio_roger {
