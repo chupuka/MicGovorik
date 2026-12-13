@@ -2072,14 +2072,17 @@ impl VoiceApp {
             if pad_mon != pad_mon_now {
                 set_pad_monitor = Some(pad_mon);
             }
-            let (hrect, hr) = child.allocate_exact_size(egui::vec2(196.0, 19.0), egui::Sense::hover());
-            child.painter().with_clip_rect(hrect).text(hrect.left_center(), egui::Align2::LEFT_CENTER, truncate_chars(&format!("Стоп всё: {stop_hk}"), 30), egui::FontId::proportional(11.5), C_SOFT);
+            let (hrect, hr) = child.allocate_exact_size(egui::vec2(150.0, 19.0), egui::Sense::hover());
+            child.painter().with_clip_rect(hrect).text(hrect.left_center(), egui::Align2::LEFT_CENTER, truncate_chars(&format!("Стоп всё: {stop_hk}"), 24), egui::FontId::proportional(11.5), C_SOFT);
             hr.on_hover_text(format!("Стоп всё — хоткей: {stop_hk}"));
             if glass_btn(&mut child, "Захват", egui::vec2(66.0, 24.0), 0, C_INDIGO, true).on_hover_text("Назначить глобальный хоткей для остановки всех пэдов").clicked() {
                 capture_target = Some(HotkeyTarget::StopAll);
             }
             if glass_btn(&mut child, "Сброс", egui::vec2(58.0, 24.0), 0, C_INDIGO, true).on_hover_text("Снять хоткей стоп всё").clicked() {
                 clear_hotkey = Some(HotkeyTarget::StopAll);
+            }
+            if glass_btn(&mut child, "Сбросить на стандартные", egui::vec2(168.0, 24.0), 0, C_INDIGO, true).on_hover_text("Вернуть встроенные звуки в пэды 1–8").clicked() {
+                control.reset_builtins();
             }
             let right_w = 102.0 + if capturing == Some(HotkeyTarget::StopAll) { 220.0 } else if !msg_text.is_empty() { 232.0 } else { 190.0 };
             let spacer = (child.available_width() - right_w).max(0.0);
@@ -2280,8 +2283,12 @@ impl VoiceApp {
             body.add_space(2.0);
             if let Some(path) = &snap.path {
                 let (prect, presp) = body.allocate_exact_size(egui::vec2(bw, 16.0), egui::Sense::hover());
-                body.painter().with_clip_rect(prect).text(prect.left_center(), egui::Align2::LEFT_CENTER, truncate_chars(&path.display().to_string(), 52), egui::FontId::proportional(11.5), C_MUTED);
-                presp.on_hover_text(path.display().to_string());
+                if path.to_string_lossy().starts_with("builtin:") {
+                    body.painter().with_clip_rect(prect).text(prect.left_center(), egui::Align2::LEFT_CENTER, "Встроенный звук", egui::FontId::proportional(11.5), C_MUTED);
+                } else {
+                    body.painter().with_clip_rect(prect).text(prect.left_center(), egui::Align2::LEFT_CENTER, truncate_chars(&path.display().to_string(), 52), egui::FontId::proportional(11.5), C_MUTED);
+                    presp.on_hover_text(path.display().to_string());
+                }
             } else {
                 let (prect, _pr) = body.allocate_exact_size(egui::vec2(bw, 16.0), egui::Sense::hover());
                 body.painter().with_clip_rect(prect).text(prect.left_center(), egui::Align2::LEFT_CENTER, "Файл не назначен", egui::FontId::proportional(11.5), C_MUTED);
