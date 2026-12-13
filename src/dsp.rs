@@ -101,7 +101,6 @@ struct RnDenoise {
     fifo: [f32; RN_FIFO],
     fifo_read: usize,
     fifo_count: usize,
-    primed: bool,
     vad: f32,
 }
 
@@ -115,7 +114,6 @@ impl RnDenoise {
             fifo: [0.0; RN_FIFO],
             fifo_read: 0,
             fifo_count: 0,
-            primed: false,
             vad: 0.0,
         }
     }
@@ -124,7 +122,6 @@ impl RnDenoise {
         self.in_pos = 0;
         self.fifo_read = 0;
         self.fifo_count = 0;
-        self.primed = false;
     }
 
     fn push_fifo(&mut self, v: f32) {
@@ -154,15 +151,11 @@ impl RnDenoise {
         if self.in_pos >= RN_FRAME {
             self.in_pos = 0;
             self.vad = self.state.process_frame(&mut self.out_buf, &self.in_buf);
-            if self.primed {
-                let m = mix.clamp(0.0, 1.0);
-                for i in 0..RN_FRAME {
-                    let dry = self.in_buf[i] / 32767.0;
-                    let wet = self.out_buf[i] / 32767.0;
-                    self.push_fifo(dry * (1.0 - m) + wet * m);
-                }
-            } else {
-                self.primed = true;
+            let m = mix.clamp(0.0, 1.0);
+            for i in 0..RN_FRAME {
+                let dry = self.in_buf[i] / 32767.0;
+                let wet = self.out_buf[i] / 32767.0;
+                self.push_fifo(dry * (1.0 - m) + wet * m);
             }
         }
         if self.fifo_count > 0 { self.pop_fifo() } else { x }
@@ -261,6 +254,9 @@ impl PitchShifter {
     }
 
     fn process(&mut self, x: f32, enabled: bool, semitones: f32, mix: f32) -> f32 {
+        if !enabled {
+            return x;
+        }
         self.cur_semi += (semitones.clamp(-12.0, 12.0) - self.cur_semi) * 0.0015;
         self.cur_mix += (mix.clamp(0.0, 1.0) - self.cur_mix) * 0.002;
         self.buf[self.write_pos] = x;
@@ -283,9 +279,6 @@ impl PitchShifter {
         }
         self.phase = (self.phase + ((ratio as f64) - 1.0) / PITCH_WINDOW).rem_euclid(1.0);
         self.write_pos = (self.write_pos + 1) % PITCH_BUF;
-        if !enabled {
-            return x;
-        }
         x * (1.0 - self.cur_mix) + wet * self.cur_mix
     }
 }
@@ -519,6 +512,7 @@ pub struct Processor {
     reverb: ReverbEffect,
     prev_gate_open: bool,
     ceiling: f32,
+    lim_gain: f32,
 }
 
 impl Processor {
@@ -534,6 +528,7 @@ impl Processor {
             reverb: ReverbEffect::new(),
             prev_gate_open: false,
             ceiling: db_to_linear(-0.5),
+            lim_gain: 1.0,
         }
     }
 
@@ -552,6 +547,7 @@ impl Processor {
             self.gate.open = false;
             self.comp.gr_db = 0.0;
             self.prev_gate_open = false;
+            self.lim_gain = 1.0;
             meters.input_peak.store(in_peak.to_bits(), Ordering::Relaxed);
             meters.output_peak.store(out_peak.to_bits(), Ordering::Relaxed);
             meters.gain_reduction_db.store(0.0f32.to_bits(), Ordering::Relaxed);
@@ -567,6 +563,8 @@ impl Processor {
         let comp_atk = time_coeff(p.comp_attack_ms);
         let comp_rel = time_coeff(p.comp_release_ms);
         let makeup = db_to_linear(p.comp_makeup_db);
+        let lim_atk = time_coeff(0.5);
+        let lim_rel = time_coeff(40.0);
         for &raw in input {
             in_peak = in_peak.max(raw.abs());
             let mut x = raw * in_gain;
@@ -583,7 +581,12 @@ impl Processor {
             x = self.radio.process(x, p.radio_enabled, p.radio_drive, p.radio_mix, p.radio_noise);
             x = self.comp.process(x, p.comp_enabled, p.comp_threshold_db, p.comp_ratio, comp_atk, comp_rel, makeup);
             x = self.reverb.process(x, p.reverb_enabled, p.reverb_room_size, p.reverb_damping, p.reverb_mix);
-            x = x.clamp(-self.ceiling, self.ceiling);
+            let peak = x.abs();
+            let target_gain = if peak > self.ceiling { self.ceiling / peak } else { 1.0 };
+            let lim_c = if target_gain < self.lim_gain { lim_atk } else { lim_rel };
+            self.lim_gain = lim_c * self.lim_gain + (1.0 - lim_c) * target_gain;
+            let gain = if peak > self.ceiling { self.lim_gain.min(target_gain) } else { self.lim_gain };
+            x *= gain;
             out_peak = out_peak.max(x.abs());
             output.push(x);
         }

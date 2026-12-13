@@ -592,12 +592,34 @@ pub fn factory_presets() -> Vec<(&'static str, Config)> {
     anime.comp_threshold_db = -20.0;
     anime.comp_ratio = 2.5;
     anime.comp_makeup_db = 2.0;
-    vec![
+    let mut presets = vec![
         ("Чистый Discord", discord),
         ("Подкаст / Диктор", podcast),
         ("Тёплый бас", warm_bass),
         ("Рация / Тактический", radio),
         ("Демон / Низкий голос", demon),
         ("Аниме / Гелий", anime),
-    ]
+    ];
+    for (_, cfg) in &mut presets {
+        if !cfg.pitch_enabled {
+            cfg.pitch_semitones = 0.0;
+            cfg.pitch_mix = 0.0;
+        }
+        if !cfg.saturation_enabled {
+            cfg.saturation_drive = 0.0;
+            cfg.saturation_mix = 0.0;
+        }
+        if !cfg.radio_enabled {
+            cfg.radio_drive = 0.0;
+            cfg.radio_mix = 0.0;
+            cfg.radio_noise = false;
+            cfg.radio_roger = false;
+        }
+        if !cfg.reverb_enabled {
+            cfg.reverb_room_size = 0.0;
+            cfg.reverb_damping = 0.0;
+            cfg.reverb_mix = 0.0;
+        }
+    }
+    presets
 }

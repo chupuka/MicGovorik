@@ -366,21 +366,24 @@ fn build_output_by_fmt(dev: &cpal::Device, cfg: StreamConfig, fmt: SampleFormat,
     }
 }
 
-fn dsp_loop(mut cons_in: HeapCons<f32>, mut prod_out: HeapProd<f32>, mut prod_mon: HeapProd<f32>, mut prod_ui_out: HeapProd<f32>, in_rate: u32, running: Arc<AtomicBool>, shared: Arc<SharedParams>, meters: Arc<Meters>) {
+fn dsp_loop(mut cons_in: HeapCons<f32>, mut prod_out: HeapProd<f32>, mut prod_mon: HeapProd<f32>, mut prod_ui_out: HeapProd<f32>, in_rate: u32, running: Arc<AtomicBool>, shared: Arc<SharedParams>, meters: Arc<Meters>, err_in: Arc<AtomicBool>, err_out: Arc<AtomicBool>, err_mon: Arc<AtomicBool>) {
     let mut processor = Processor::new();
     let mut resampler = InResampler::new(in_rate);
     let mut raw_buf = vec![0.0f32; 4096];
     let mut resampled: Vec<f32> = Vec::with_capacity(4096);
     let mut processed: Vec<f32> = Vec::with_capacity(4096);
+    let mut settled: usize = 0;
     while running.load(Ordering::Relaxed) {
         let occupied = cons_in.occupied_len();
-        if occupied < 96 || prod_out.occupied_len() > OUT_CAPACITY / 2 {
+        if occupied < 96 {
             std::thread::sleep(Duration::from_micros(300));
             continue;
         }
         let capacity = cons_in.capacity().get().max(1) as f32;
-        let fill = occupied as f32 / capacity;
-        let adj = ((fill - TARGET_FILL) * 0.02).clamp(-0.005, 0.005);
+        let fill_in = occupied as f32 / capacity;
+        let out_capacity = prod_out.capacity().get().max(1) as f32;
+        let fill_out = prod_out.occupied_len() as f32 / out_capacity;
+        let adj = (((fill_in - TARGET_FILL) + (TARGET_FILL - fill_out)) * 0.02).clamp(-0.005, 0.005);
         resampler.set_step(in_rate, adj);
         let n = cons_in.pop_slice(&mut raw_buf);
         if n == 0 {
@@ -391,11 +394,23 @@ fn dsp_loop(mut cons_in: HeapCons<f32>, mut prod_out: HeapProd<f32>, mut prod_mo
         resampler.process(&raw_buf[..n], &mut resampled);
         processed.clear();
         processor.process_block(&resampled, &mut processed, &shared, &meters);
-        let _ = prod_out.push_slice(&processed);
+        let vacant = prod_out.vacant_len();
+        if processed.len() > vacant {
+            let excess = processed.len() - vacant;
+            let _ = prod_out.push_slice(&processed[excess..]);
+        } else {
+            let _ = prod_out.push_slice(&processed);
+        }
         if shared.monitor_enabled.load(Ordering::Relaxed) {
             let _ = prod_mon.push_slice(&processed);
         }
         let _ = prod_ui_out.push_slice(&processed);
+        settled += processed.len();
+        if settled <= IN_CAPACITY {
+            err_in.store(false, Ordering::Relaxed);
+            err_out.store(false, Ordering::Relaxed);
+            err_mon.store(false, Ordering::Relaxed);
+        }
     }
 }
 
@@ -503,15 +518,28 @@ impl AudioEngine {
         let mut out_rate: u32 = SAMPLE_RATE;
         let mut out_desc = String::from("—");
         let mut main_dev_id: Option<String> = None;
+        let mut mon_pre_id: Option<String> = None;
+        let mut mon_pre_desc = String::new();
+        if let Some(mname) = monitor_name {
+            if let Some(mdev) = find_output_device(&host, Some(mname)) {
+                mon_pre_id = mdev.id().ok().map(|i| format!("{i:?}"));
+                mon_pre_desc = mdev.to_string();
+            }
+        }
         match find_output_device(&host, output_name) {
             Some(dev) => {
                 out_desc = dev.to_string();
                 main_dev_id = dev.id().ok().map(|i| format!("{i:?}"));
+                let same_pre = match (&main_dev_id, &mon_pre_id) {
+                    (Some(a), Some(b)) => a == b,
+                    _ => !mon_pre_desc.is_empty() && mon_pre_desc == out_desc,
+                };
+                let main_monitor = if same_pre { Some(self.shared.clone()) } else { None };
                 let mut last_err = String::from("нет подходящих конфигураций устройства");
                 for (cfg, fmt) in output_candidates(&dev) {
                     let out_rb = HeapRb::<f32>::new(OUT_CAPACITY);
                     let (prod_candidate, cons_candidate) = out_rb.split();
-                    match build_output_by_fmt(&dev, cfg, fmt, cons_candidate, None, self.out_error.clone()) {
+                    match build_output_by_fmt(&dev, cfg, fmt, cons_candidate, main_monitor.clone(), self.out_error.clone()) {
                         Ok(s) => {
                             out_stream = Some(s);
                             prod_out = Some(prod_candidate);
@@ -661,19 +689,13 @@ impl AudioEngine {
         let running = self.running.clone();
         let shared = self.shared.clone();
         let meters = self.meters.clone();
+        let err_in = self.in_error.clone();
+        let err_out = self.out_error.clone();
+        let err_mon = self.mon_error.clone();
         let handle = std::thread::spawn(move || {
-            dsp_loop(cons_in, prod_out, prod_mon, prod_ui_out, in_rate, running, shared, meters);
+            dsp_loop(cons_in, prod_out, prod_mon, prod_ui_out, in_rate, running, shared, meters, err_in, err_out, err_mon);
         });
         self.dsp_handle = Some(handle);
-        let delayed_in = self.in_error.clone();
-        let delayed_out = self.out_error.clone();
-        let delayed_mon = self.mon_error.clone();
-        std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(500));
-            delayed_in.store(false, Ordering::Relaxed);
-            delayed_out.store(false, Ordering::Relaxed);
-            delayed_mon.store(false, Ordering::Relaxed);
-        });
         self.last_error = errors.join("\n");
         let status = if errors.is_empty() {
             format!("Работает · вход {in_rate} Гц · выход {out_rate} Гц{mon_note}")
