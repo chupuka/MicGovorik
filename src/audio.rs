@@ -14,8 +14,8 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 const BLOCK: usize = 480;
-const IN_CAPACITY: usize = 4800;
-const OUT_CAPACITY: usize = 4800;
+const IN_CAPACITY: usize = 16384;
+const OUT_CAPACITY: usize = 16384;
 const MON_CAPACITY: usize = 4800;
 const UI_CAPACITY: usize = 8192;
 const TARGET_FILL: f64 = 0.5;
@@ -139,12 +139,9 @@ fn add_candidate(list: &mut Vec<(StreamConfig, SampleFormat)>, cfg: StreamConfig
 }
 
 fn add_candidate_both(list: &mut Vec<(StreamConfig, SampleFormat)>, cfg: StreamConfig, fmt: SampleFormat) {
-    let mut fixed = cfg.clone();
-    fixed.buffer_size = cpal::BufferSize::Fixed(480);
-    add_candidate(list, fixed, fmt);
-    let mut fallback = cfg;
-    fallback.buffer_size = cpal::BufferSize::Default;
-    add_candidate(list, fallback, fmt);
+    let mut def = cfg;
+    def.buffer_size = cpal::BufferSize::Default;
+    add_candidate(list, def, fmt);
 }
 
 fn config_candidates(ranges: Vec<cpal::SupportedStreamConfigRange>, default_cfg: Option<cpal::SupportedStreamConfig>) -> Vec<(StreamConfig, SampleFormat)> {
@@ -209,7 +206,7 @@ fn low_latency_sinc() -> SincInterpolationParameters {
 fn drift_step(rel: &mut f64, integral: &mut f64, fill: f64, target: f64) {
     let err = (fill - target).clamp(-1.0, 1.0);
     *integral = (*integral + err * 0.0004).clamp(-0.004, 0.004);
-    let desired = (1.0 - (err * 0.003 + *integral)).clamp(0.995, 1.005);
+    let desired = (1.0 - (err * 0.001 + *integral)).clamp(0.995, 1.005);
     let delta = (desired - *rel).clamp(-0.00005, 0.00005);
     *rel += delta;
 }
@@ -630,7 +627,7 @@ fn push_block(prod: &mut HeapProd<f32>, block: &[f32]) -> bool {
     prod.vacant_len() >= block.len() && prod.push_slice(block) == block.len()
 }
 
-fn dsp_loop(mut cons_in: HeapCons<f32>, mut prod_out: HeapProd<f32>, mut prod_mon: HeapProd<f32>, mut prod_ui_out: HeapProd<f32>, in_rate: u32, running: Arc<AtomicBool>, shared: Arc<SharedParams>, meters: Arc<Meters>, err_in: Arc<AtomicBool>, wake_slot: Arc<std::sync::OnceLock<std::thread::Thread>>, mut pacing: Pacing, monitor_routed: bool, pad_rt: Option<Arc<PadRtState>>, pad_session: Option<(HeapCons<RtCommand>, HeapProd<Arc<Vec<f32>>>)>, err_out: Arc<AtomicBool>, err_mon: Arc<AtomicBool>, mon_drift: Arc<AtomicBool>) {
+fn dsp_loop(mut cons_in: HeapCons<f32>, mut prod_out: HeapProd<f32>, mut prod_mon: HeapProd<f32>, mut prod_ui_out: HeapProd<f32>, in_rate: u32, running: Arc<AtomicBool>, shared: Arc<SharedParams>, meters: Arc<Meters>, err_in: Arc<AtomicBool>, wake_slot: Arc<std::sync::OnceLock<std::thread::Thread>>, mut pacing: Pacing, monitor_routed: bool, main_gated_by_monitor: bool, pad_rt: Option<Arc<PadRtState>>, pad_session: Option<(HeapCons<RtCommand>, HeapProd<Arc<Vec<f32>>>)>, err_out: Arc<AtomicBool>, err_mon: Arc<AtomicBool>, mon_drift: Arc<AtomicBool>) {
     let _ = wake_slot.set(std::thread::current());
     let mut guard = ProAudioThreadGuard::new();
     guard.ensure();
@@ -716,6 +713,9 @@ fn dsp_loop(mut cons_in: HeapCons<f32>, mut prod_out: HeapProd<f32>, mut prod_mo
         let pad_monitor = pad_rt.as_ref().map(|c| c.pad_monitor()).unwrap_or(false);
         mix_output_buses(&voice_out, &pad_bus, voice_monitor, pad_monitor, &mut main_mix, &mut monitor_mix);
         main_limiter.process_block(&mut main_mix);
+        if main_gated_by_monitor && !voice_monitor {
+            main_mix.fill(0.0);
+        }
         let main_peak = main_mix.iter().fold(0.0f32, |acc, &s| acc.max(s.abs()));
         meters.output_peak.store(main_peak.to_bits(), Ordering::Relaxed);
         if !push_block(&mut prod_out, &main_mix) {
@@ -1035,7 +1035,7 @@ impl AudioEngine {
         let out_error = self.out_error.clone();
         let mon_error = self.mon_error.clone();
         let handle = std::thread::spawn(move || {
-            dsp_loop(cons_in, prod_out, prod_mon, prod_ui_out, in_rate, running, shared, meters, err_in, wake_slot.clone(), pacing, monitor_routed, pad_rt, pad_session, out_error, mon_error, mon_drift);
+            dsp_loop(cons_in, prod_out, prod_mon, prod_ui_out, in_rate, running, shared, meters, err_in, wake_slot.clone(), pacing, monitor_routed, same_ep, pad_rt, pad_session, out_error, mon_error, mon_drift);
         });
         self.dsp_handle = Some(handle);
         self.last_error = errors.join("\n");

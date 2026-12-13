@@ -1530,12 +1530,10 @@ impl VoiceApp {
         if !msg_fresh && !self.preset_message.is_empty() {
             self.preset_message.clear();
         }
-        let msg_clone = if msg_fresh { self.preset_message.clone() } else { String::new() };
         let active_user = self.active_user_preset_idx();
         let active_name = self.active_preset_name().unwrap_or_else(|| String::from("Пресет"));
         let del_w = if active_user.is_some() { 44.0 } else { 0.0 };
-        let msg_w = if msg_fresh { 160.0 } else { 0.0 };
-        let right_w = 204.0 + 44.0 + del_w + msg_w;
+        let right_w = 160.0 + 44.0 + del_w;
         let seg_w = ((inner.width() - right_w - 274.0 - 60.0) / 3.0).clamp(120.0, 300.0);
         let mon_now = self.config.monitor_enabled;
         let restart_dot = self.needs_restart;
@@ -1577,18 +1575,13 @@ impl VoiceApp {
             }
             let spacer = (child.available_width() - right_w).max(0.0);
             child.add_space(spacer);
-            if msg_fresh {
-                let (mrect, mresp) = child.allocate_exact_size(egui::vec2(150.0, 34.0), egui::Sense::hover());
-                child.painter().with_clip_rect(mrect).text(mrect.left_center(), egui::Align2::LEFT_CENTER, truncate_chars(&msg_clone, 24), egui::FontId::proportional(11.5), C_MUTED);
-                mresp.on_hover_text(msg_clone.clone());
-            }
             child.vertical(|ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(0.0, 1.0);
-                let (lrect, _lr) = ui.allocate_exact_size(egui::vec2(204.0, 12.0), egui::Sense::hover());
+                let (lrect, _lr) = ui.allocate_exact_size(egui::vec2(160.0, 12.0), egui::Sense::hover());
                 ui.painter().with_clip_rect(lrect).text(lrect.left_center(), egui::Align2::LEFT_CENTER, "Пресет", egui::FontId::proportional(10.5), C_MUTED);
                 egui::ComboBox::from_id_salt("preset_combo")
-                    .selected_text(truncate_chars(&active_name, 26))
-                    .width(204.0)
+                    .selected_text(truncate_chars(&active_name, 20))
+                    .width(160.0)
                     .show_ui(ui, |ui| {
                         ui.label(egui::RichText::new("Заводские").size(11.0).color(C_MUTED));
                         for (i, (name, _cfg)) in self.factory.iter().enumerate() {
