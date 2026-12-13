@@ -39,8 +39,8 @@ pub fn app_icon_rgba() -> (Vec<u8>, u32, u32) {
     let subs = 3usize;
     let mut data = vec![0u8; size * size * 4];
     let bg = (13.0f32, 16.0f32, 26.0f32);
-    let c_top = (56.0f32, 189.0f32, 248.0f32);
-    let c_bot = (129.0f32, 140.0f32, 248.0f32);
+    let c_top = (139.0f32, 124.0f32, 246.0f32);
+    let c_bot = (38.0f32, 48.0f32, 92.0f32);
     let total = (subs * subs) as f32;
     for y in 0..size {
         for x in 0..size {
@@ -85,7 +85,7 @@ impl TrayController {
     pub fn new(preset_names: &[String]) -> Option<Self> {
         let menu = Menu::new();
         let open_item = MenuItem::with_id("open", "Открыть VoiceDSP", true, None);
-        let bypass_item = MenuItem::with_id("bypass", "Bypass: выкл", true, None);
+        let bypass_item = MenuItem::with_id("bypass", "Bypass голосового DSP: выкл", true, None);
         menu.append(&open_item).ok()?;
         menu.append(&bypass_item).ok()?;
         menu.append(&PredefinedMenuItem::separator()).ok()?;
@@ -98,7 +98,7 @@ impl TrayController {
         menu.append(&exit_item).ok()?;
         let (rgba, icon_w, icon_h) = app_icon_rgba();
         let icon = Icon::from_rgba(rgba, icon_w, icon_h).ok()?;
-        let tray = TrayIconBuilder::new().with_menu(Box::new(menu)).with_tooltip("VoiceDSP").with_icon(icon).build().ok()?;
+        let tray = TrayIconBuilder::new().with_menu(Box::new(menu)).with_tooltip("MICGOVORIK").with_icon(icon).build().ok()?;
         Some(Self { tray, bypass_item })
     }
 
@@ -140,6 +140,6 @@ impl TrayController {
         if let Ok(icon) = Icon::from_rgba(rgba, icon_w, icon_h) {
             let _ = self.tray.set_icon(Some(icon));
         }
-        self.bypass_item.set_text(if bypass_on { "Bypass: вкл" } else { "Bypass: выкл" });
+        self.bypass_item.set_text(if bypass_on { "Bypass голосового DSP: вкл" } else { "Bypass голосового DSP: выкл" });
     }
 }

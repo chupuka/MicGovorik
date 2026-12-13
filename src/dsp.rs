@@ -100,11 +100,12 @@ struct RnDenoise {
     state: Box<DenoiseState<'static>>,
     in_buf: [f32; RN_FRAME],
     out_buf: [f32; RN_FRAME],
+    prev_dry: [f32; RN_FRAME],
+    has_prev: bool,
     in_pos: usize,
     fifo: [f32; RN_FIFO],
     fifo_read: usize,
     fifo_count: usize,
-    started: bool,
     vad: f32,
 }
 
@@ -114,11 +115,12 @@ impl RnDenoise {
             state: DenoiseState::new(),
             in_buf: [0.0; RN_FRAME],
             out_buf: [0.0; RN_FRAME],
+            prev_dry: [0.0; RN_FRAME],
+            has_prev: false,
             in_pos: 0,
             fifo: [0.0; RN_FIFO],
             fifo_read: 0,
             fifo_count: 0,
-            started: false,
             vad: 0.0,
         }
     }
@@ -127,7 +129,7 @@ impl RnDenoise {
         self.in_pos = 0;
         self.fifo_read = 0;
         self.fifo_count = 0;
-        self.started = false;
+        self.has_prev = false;
     }
 
     fn push_fifo(&mut self, v: f32) {
@@ -158,14 +160,16 @@ impl RnDenoise {
             self.in_pos = 0;
             self.vad = self.state.process_frame(&mut self.out_buf, &self.in_buf);
             let m = mix.clamp(0.0, 1.0);
-            for i in 0..RN_FRAME {
-                let dry = self.in_buf[i] / 32767.0;
-                let wet = self.out_buf[i] / 32767.0;
-                self.push_fifo(dry * (1.0 - m) + wet * m);
+            if !self.has_prev {
+                self.has_prev = true;
+            } else {
+                for i in 0..RN_FRAME {
+                    let wet = self.out_buf[i] / 32767.0;
+                    self.push_fifo(self.prev_dry[i] * (1.0 - m) + wet * m);
+                }
             }
-            if !self.started {
-                self.started = true;
-                return 0.0;
+            for i in 0..RN_FRAME {
+                self.prev_dry[i] = self.in_buf[i] / 32767.0;
             }
         }
         if self.fifo_count > 0 { self.pop_fifo() } else { 0.0 }
@@ -514,29 +518,78 @@ fn time_coeff(ms: f32) -> f32 {
 struct Agc {
     env: f32,
     gain_db: f32,
+    hangover: usize,
 }
 
 impl Agc {
     fn new() -> Self {
-        Self { env: 0.0, gain_db: 0.0 }
+        Self { env: 0.0, gain_db: 0.0, hangover: 0 }
     }
 
-    fn process(&mut self, x: f32, enabled: bool, target_db: f32, vad: f32, noise_floor_lin: f32, env_atk_c: f32, env_rel_c: f32, atk_c: f32, rel_c: f32) -> f32 {
+    fn process(&mut self, x: f32, enabled: bool, target_db: f32, vad: f32, rn_active: bool, noise_floor_lin: f32, env_atk_c: f32, env_rel_c: f32, atk_c: f32, rel_c: f32) -> f32 {
         let a = x.abs();
         let dc = if a > self.env { env_atk_c } else { env_rel_c };
         self.env = dc * self.env + (1.0 - dc) * a;
         if !enabled {
             self.gain_db = 0.0;
+            self.hangover = 0;
             return x;
         }
-        let speech = vad > 0.35 || self.env > noise_floor_lin;
+        let voice = if rn_active { vad > 0.35 } else { self.env > noise_floor_lin };
+        if voice {
+            self.hangover = 4800;
+        } else if self.hangover > 0 {
+            self.hangover -= 1;
+        }
+        let speech = self.hangover > 0 && (voice || self.env > noise_floor_lin * 0.5);
         if speech {
             let level_db = linear_to_db(self.env.max(1.0e-9));
             let desired = (target_db - level_db).clamp(-12.0, 24.0);
             let c = if desired > self.gain_db { atk_c } else { rel_c };
             self.gain_db = c * self.gain_db + (1.0 - c) * desired;
+        } else {
+            self.gain_db = rel_c * self.gain_db;
         }
         x * db_to_linear(self.gain_db)
+    }
+}
+
+pub struct BrickwallLimiter {
+    ceiling: f32,
+    gain: f32,
+    release_coeff: f32,
+}
+
+impl BrickwallLimiter {
+    pub fn new() -> Self {
+        Self {
+            ceiling: db_to_linear(-0.5),
+            gain: 1.0,
+            release_coeff: time_coeff(50.0),
+        }
+    }
+
+    pub fn process_sample(&mut self, x: f32) -> f32 {
+        let peak = x.abs();
+        let target = if peak > self.ceiling { self.ceiling / peak } else { 1.0 };
+        if target < self.gain {
+            self.gain = target;
+        } else {
+            self.gain = self.release_coeff * self.gain + (1.0 - self.release_coeff) * target;
+        }
+        x * self.gain
+    }
+
+    pub fn process_block(&mut self, block: &mut [f32]) {
+        for s in block.iter_mut() {
+            *s = self.process_sample(*s);
+        }
+    }
+}
+
+impl Default for BrickwallLimiter {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -551,8 +604,6 @@ pub struct Processor {
     radio: RadioEffect,
     reverb: ReverbEffect,
     prev_gate_open: bool,
-    ceiling: f32,
-    lim_gain: f32,
 }
 
 impl Processor {
@@ -568,19 +619,17 @@ impl Processor {
             radio: RadioEffect::new(),
             reverb: ReverbEffect::new(),
             prev_gate_open: false,
-            ceiling: db_to_linear(-0.5),
-            lim_gain: 1.0,
         }
     }
 
-    pub fn process_block(&mut self, input: &[f32], output: &mut Vec<f32>, shared: &SharedParams, meters: &Meters) {
+    pub fn process_block(&mut self, input: &[f32], output: &mut [f32], shared: &SharedParams, meters: &Meters) {
         let p = shared.snapshot();
         let mut in_peak = 0.0f32;
         let mut out_peak = 0.0f32;
         if p.bypass {
-            for &s in input {
+            for (slot, &s) in output.iter_mut().zip(input.iter()) {
                 in_peak = in_peak.max(s.abs());
-                output.push(s);
+                *slot = s;
             }
             out_peak = in_peak;
             self.rn.reset();
@@ -589,8 +638,8 @@ impl Processor {
             self.comp.gr_db = 0.0;
             self.agc.env = 0.0;
             self.agc.gain_db = 0.0;
+            self.agc.hangover = 0;
             self.prev_gate_open = false;
-            self.lim_gain = 1.0;
             meters.input_peak.store(in_peak.to_bits(), Ordering::Relaxed);
             meters.output_peak.store(out_peak.to_bits(), Ordering::Relaxed);
             meters.gain_reduction_db.store(0.0f32.to_bits(), Ordering::Relaxed);
@@ -607,19 +656,17 @@ impl Processor {
         let comp_atk = time_coeff(p.comp_attack_ms);
         let comp_rel = time_coeff(p.comp_release_ms);
         let makeup = db_to_linear(p.comp_makeup_db);
-        let lim_atk = time_coeff(0.5);
-        let lim_rel = time_coeff(40.0);
         let agc_env_atk = time_coeff(5.0);
         let agc_env_rel = time_coeff(120.0);
         let agc_atk = time_coeff(30.0);
         let agc_rel = time_coeff(800.0);
-        for &raw in input {
+        for (&raw, slot) in input.iter().zip(output.iter_mut()) {
             in_peak = in_peak.max(raw.abs());
             let mut x = raw * in_gain;
             x = self.rn.process(x, p.noise_enabled, p.noise_mix);
             x = self.eq.process_hp(x);
-            let vad_now = self.rn.vad;
-            x = self.agc.process(x, p.agc_enabled, p.agc_target_db, vad_now, thr_lin, agc_env_atk, agc_env_rel, agc_atk, agc_rel);
+            let vad_now = if p.noise_enabled { self.rn.vad } else { 0.0 };
+            x = self.agc.process(x, p.agc_enabled, p.agc_target_db, vad_now, p.noise_enabled, thr_lin, agc_env_atk, agc_env_rel, agc_atk, agc_rel);
             x = self.eq.process_bands(x);
             x = self.gate.process(x, p.gate_enabled, thr_lin, gate_atk, gate_rel);
             let now_open = self.gate.open;
@@ -632,14 +679,8 @@ impl Processor {
             x = self.radio.process(x, p.radio_enabled, p.radio_drive, p.radio_mix, p.radio_noise);
             x = self.comp.process(x, p.comp_enabled, p.comp_threshold_db, p.comp_ratio, comp_atk, comp_rel, makeup);
             x = self.reverb.process(x, p.reverb_enabled, p.reverb_room_size, p.reverb_damping, p.reverb_mix);
-            let peak = x.abs();
-            let target_gain = if peak > self.ceiling { self.ceiling / peak } else { 1.0 };
-            let lim_c = if target_gain < self.lim_gain { lim_atk } else { lim_rel };
-            self.lim_gain = lim_c * self.lim_gain + (1.0 - lim_c) * target_gain;
-            let gain = if peak > self.ceiling { self.lim_gain.min(target_gain) } else { self.lim_gain };
-            x *= gain;
             out_peak = out_peak.max(x.abs());
-            output.push(x);
+            *slot = x;
         }
         meters.input_peak.store(in_peak.to_bits(), Ordering::Relaxed);
         meters.output_peak.store(out_peak.to_bits(), Ordering::Relaxed);
@@ -653,5 +694,43 @@ impl Processor {
 impl Default for Processor {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn limiter_never_exceeds_ceiling_and_recovers() {
+        let mut lim = BrickwallLimiter::new();
+        let ceiling = db_to_linear(-0.5);
+        let mut block = vec![0.0f32; 480];
+        block[0] = 10.0;
+        block[1] = -10.0;
+        block[2] = 0.5;
+        block[3] = -0.5;
+        lim.process_block(&mut block);
+        for &s in &block {
+            assert!(s.abs() <= ceiling + 1.0e-6);
+        }
+        let mut silence = vec![0.0f32; 48000];
+        lim.process_block(&mut silence);
+        let recovered = lim.process_sample(0.5);
+        assert!(recovered > 0.45);
+    }
+
+    #[test]
+    fn rn_dry_mix_is_frame_aligned() {
+        let mut rn = RnDenoise::new();
+        let mut out = Vec::new();
+        for i in 0..1440usize {
+            let v = ((i / RN_FRAME) as f32) * 0.1;
+            out.push(rn.process(v, true, 0.0));
+        }
+        assert!(out[0].abs() < 1.0e-6);
+        assert!(out[479].abs() < 1.0e-6);
+        assert!(out[958].abs() < 1.0e-6);
+        assert!((out[1439] - 0.1).abs() < 1.0e-4);
     }
 }

@@ -456,6 +456,9 @@ pub struct Meters {
     pub agc_gain_db: AtomicU32,
     pub noise_vad: AtomicU32,
     pub gate_open: AtomicBool,
+    pub dropped_main_blocks: AtomicU32,
+    pub dropped_monitor_blocks: AtomicU32,
+    pub voice_zero_samples: AtomicU32,
 }
 
 impl Meters {
@@ -467,6 +470,9 @@ impl Meters {
             agc_gain_db: AtomicU32::new(0),
             noise_vad: AtomicU32::new(0),
             gate_open: AtomicBool::new(false),
+            dropped_main_blocks: AtomicU32::new(0),
+            dropped_monitor_blocks: AtomicU32::new(0),
+            voice_zero_samples: AtomicU32::new(0),
         }
     }
 
@@ -489,6 +495,15 @@ impl Meters {
     pub fn noise_vad(&self) -> f32 {
         load_f32(&self.noise_vad)
     }
+
+    pub fn dropped_main_blocks(&self) -> u32 {
+        self.dropped_main_blocks.load(Ordering::Relaxed)
+    }
+
+    pub fn dropped_monitor_blocks(&self) -> u32 {
+        self.dropped_monitor_blocks.load(Ordering::Relaxed)
+    }
+
 }
 
 impl Default for Meters {
