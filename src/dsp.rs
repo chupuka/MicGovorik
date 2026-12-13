@@ -5,7 +5,6 @@ use std::sync::atomic::Ordering;
 
 const IDENTITY: Coefficients<f32> = Coefficients { b0: 1.0, b1: 0.0, b2: 0.0, a1: 0.0, a2: 0.0 };
 const RN_FRAME: usize = 480;
-const RN_FIFO: usize = 960;
 
 #[derive(Clone, Copy, PartialEq)]
 enum BandKind {
@@ -100,12 +99,6 @@ struct RnDenoise {
     state: Box<DenoiseState<'static>>,
     in_buf: [f32; RN_FRAME],
     out_buf: [f32; RN_FRAME],
-    prev_dry: [f32; RN_FRAME],
-    has_prev: bool,
-    in_pos: usize,
-    fifo: [f32; RN_FIFO],
-    fifo_read: usize,
-    fifo_count: usize,
     vad: f32,
 }
 
@@ -115,64 +108,33 @@ impl RnDenoise {
             state: DenoiseState::new(),
             in_buf: [0.0; RN_FRAME],
             out_buf: [0.0; RN_FRAME],
-            prev_dry: [0.0; RN_FRAME],
-            has_prev: false,
-            in_pos: 0,
-            fifo: [0.0; RN_FIFO],
-            fifo_read: 0,
-            fifo_count: 0,
             vad: 0.0,
         }
     }
 
     fn reset(&mut self) {
-        self.in_pos = 0;
-        self.fifo_read = 0;
-        self.fifo_count = 0;
-        self.has_prev = false;
+        self.vad = 0.0;
     }
 
-    fn push_fifo(&mut self, v: f32) {
-        if self.fifo_count >= RN_FIFO {
+    fn process_block(&mut self, frame: &mut [f32], enabled: bool, mix: f32) {
+        if !enabled {
+            self.vad = 0.0;
             return;
         }
-        let idx = (self.fifo_read + self.fifo_count) % RN_FIFO;
-        self.fifo[idx] = v;
-        self.fifo_count += 1;
-    }
-
-    fn pop_fifo(&mut self) -> f32 {
-        let v = self.fifo[self.fifo_read];
-        self.fifo_read = (self.fifo_read + 1) % RN_FIFO;
-        self.fifo_count -= 1;
-        v
-    }
-
-    fn process(&mut self, x: f32, enabled: bool, mix: f32) -> f32 {
-        if !enabled {
-            self.reset();
-            self.vad = 0.0;
-            return x;
+        let n = frame.len().min(RN_FRAME);
+        for i in 0..n {
+            self.in_buf[i] = frame[i].clamp(-1.0, 1.0) * 32767.0;
         }
-        self.in_buf[self.in_pos] = x.clamp(-1.0, 1.0) * 32767.0;
-        self.in_pos += 1;
-        if self.in_pos >= RN_FRAME {
-            self.in_pos = 0;
-            self.vad = self.state.process_frame(&mut self.out_buf, &self.in_buf);
-            let m = mix.clamp(0.0, 1.0);
-            if !self.has_prev {
-                self.has_prev = true;
-            } else {
-                for i in 0..RN_FRAME {
-                    let wet = self.out_buf[i] / 32767.0;
-                    self.push_fifo(self.prev_dry[i] * (1.0 - m) + wet * m);
-                }
-            }
-            for i in 0..RN_FRAME {
-                self.prev_dry[i] = self.in_buf[i] / 32767.0;
-            }
+        for i in n..RN_FRAME {
+            self.in_buf[i] = 0.0;
         }
-        if self.fifo_count > 0 { self.pop_fifo() } else { 0.0 }
+        self.vad = self.state.process_frame(&mut self.out_buf, &self.in_buf);
+        let m = mix.clamp(0.0, 1.0);
+        for i in 0..n {
+            let wet = self.out_buf[i] / 32767.0;
+            let dry = self.in_buf[i] / 32767.0;
+            frame[i] = dry * (1.0 - m) + wet * m;
+        }
     }
 }
 
@@ -660,27 +622,45 @@ impl Processor {
         let agc_env_rel = time_coeff(120.0);
         let agc_atk = time_coeff(30.0);
         let agc_rel = time_coeff(800.0);
-        for (&raw, slot) in input.iter().zip(output.iter_mut()) {
-            in_peak = in_peak.max(raw.abs());
-            let mut x = raw * in_gain;
-            x = self.rn.process(x, p.noise_enabled, p.noise_mix);
-            x = self.eq.process_hp(x);
-            let vad_now = if p.noise_enabled { self.rn.vad } else { 0.0 };
-            x = self.agc.process(x, p.agc_enabled, p.agc_target_db, vad_now, p.noise_enabled, thr_lin, agc_env_atk, agc_env_rel, agc_atk, agc_rel);
-            x = self.eq.process_bands(x);
-            x = self.gate.process(x, p.gate_enabled, thr_lin, gate_atk, gate_rel);
-            let now_open = self.gate.open;
-            if self.prev_gate_open && !now_open && p.radio_enabled && p.radio_roger {
-                self.radio.trigger_beep(true);
+        let mut chunk_in = [0.0f32; RN_FRAME];
+        let mut chunk_out = [0.0f32; RN_FRAME];
+        for (c_in, c_out) in input.chunks_exact(RN_FRAME).zip(output.chunks_exact_mut(RN_FRAME)) {
+            for i in 0..RN_FRAME {
+                in_peak = in_peak.max(c_in[i].abs());
+                chunk_in[i] = c_in[i] * in_gain;
             }
-            self.prev_gate_open = now_open;
-            x = self.pitch.process(x, p.pitch_enabled, p.pitch_semitones, p.pitch_mix);
-            x = self.saturation.process(x, p.saturation_enabled, p.saturation_drive, p.saturation_mix);
-            x = self.radio.process(x, p.radio_enabled, p.radio_drive, p.radio_mix, p.radio_noise);
-            x = self.comp.process(x, p.comp_enabled, p.comp_threshold_db, p.comp_ratio, comp_atk, comp_rel, makeup);
-            x = self.reverb.process(x, p.reverb_enabled, p.reverb_room_size, p.reverb_damping, p.reverb_mix);
-            out_peak = out_peak.max(x.abs());
-            *slot = x;
+            self.rn.process_block(&mut chunk_in, p.noise_enabled, p.noise_mix);
+            let vad_now = if p.noise_enabled { self.rn.vad } else { 0.0 };
+            for i in 0..RN_FRAME {
+                let mut x = chunk_in[i];
+                x = self.eq.process_hp(x);
+                x = self.agc.process(x, p.agc_enabled, p.agc_target_db, vad_now, p.noise_enabled, thr_lin, agc_env_atk, agc_env_rel, agc_atk, agc_rel);
+                x = self.eq.process_bands(x);
+                x = self.gate.process(x, p.gate_enabled, thr_lin, gate_atk, gate_rel);
+                let now_open = self.gate.open;
+                if self.prev_gate_open && !now_open && p.radio_enabled && p.radio_roger {
+                    self.radio.trigger_beep(true);
+                }
+                self.prev_gate_open = now_open;
+                x = self.pitch.process(x, p.pitch_enabled, p.pitch_semitones, p.pitch_mix);
+                x = self.saturation.process(x, p.saturation_enabled, p.saturation_drive, p.saturation_mix);
+                x = self.radio.process(x, p.radio_enabled, p.radio_drive, p.radio_mix, p.radio_noise);
+                x = self.comp.process(x, p.comp_enabled, p.comp_threshold_db, p.comp_ratio, comp_atk, comp_rel, makeup);
+                x = self.reverb.process(x, p.reverb_enabled, p.reverb_room_size, p.reverb_damping, p.reverb_mix);
+                out_peak = out_peak.max(x.abs());
+                chunk_out[i] = x;
+            }
+            c_out.copy_from_slice(&chunk_out);
+        }
+        let rem = input.len() % RN_FRAME;
+        if rem > 0 {
+            let tail_in = &input[input.len() - rem..];
+            let tail_start = output.len() - rem;
+            let tail_out = &mut output[tail_start..];
+            for (slot, &raw) in tail_out.iter_mut().zip(tail_in.iter()) {
+                in_peak = in_peak.max(raw.abs());
+                *slot = 0.0;
+            }
         }
         meters.input_peak.store(in_peak.to_bits(), Ordering::Relaxed);
         meters.output_peak.store(out_peak.to_bits(), Ordering::Relaxed);
@@ -689,6 +669,7 @@ impl Processor {
         meters.noise_vad.store(self.rn.vad.to_bits(), Ordering::Relaxed);
         meters.gate_open.store(self.gate.open, Ordering::Relaxed);
     }
+
 }
 
 impl Default for Processor {
@@ -724,13 +705,30 @@ mod tests {
     fn rn_dry_mix_is_frame_aligned() {
         let mut rn = RnDenoise::new();
         let mut out = Vec::new();
-        for i in 0..1440usize {
-            let v = ((i / RN_FRAME) as f32) * 0.1;
-            out.push(rn.process(v, true, 0.0));
+        for f in 0..3usize {
+            let v = (f as f32) * 0.1;
+            let mut frame = [v; RN_FRAME];
+            rn.process_block(&mut frame, true, 0.0);
+            out.extend_from_slice(&frame);
         }
         assert!(out[0].abs() < 1.0e-6);
         assert!(out[479].abs() < 1.0e-6);
-        assert!(out[958].abs() < 1.0e-6);
-        assert!((out[1439] - 0.1).abs() < 1.0e-4);
+        assert!((out[480] - 0.1).abs() < 1.0e-4);
+        assert!((out[1439] - 0.2).abs() < 1.0e-4);
+    }
+
+    #[test]
+    fn rn_wet_finite_and_disabled_passes_dry() {
+        let mut rn = RnDenoise::new();
+        let mut dry = [0.25f32; RN_FRAME];
+        rn.process_block(&mut dry, false, 1.0);
+        assert!(dry.iter().all(|&s| (s - 0.25).abs() < 1.0e-6));
+        let mut wet = [0.25f32; RN_FRAME];
+        rn.process_block(&mut wet, true, 1.0);
+        assert!(wet.iter().all(|s| s.is_finite()));
+        let mut rn_fresh = RnDenoise::new();
+        let mut silence = [0.0f32; RN_FRAME];
+        rn_fresh.process_block(&mut silence, true, 1.0);
+        assert!(silence.iter().all(|&s| s.abs() < 1.0e-4));
     }
 }

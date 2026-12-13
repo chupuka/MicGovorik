@@ -495,6 +495,8 @@ pub struct Meters {
     pub dropped_main_blocks: AtomicU32,
     pub dropped_monitor_blocks: AtomicU32,
     pub voice_zero_samples: AtomicU32,
+    pub dsp_load_permille: AtomicU32,
+    pub in_fill_samples: AtomicU32,
 }
 
 impl Meters {
@@ -509,6 +511,8 @@ impl Meters {
             dropped_main_blocks: AtomicU32::new(0),
             dropped_monitor_blocks: AtomicU32::new(0),
             voice_zero_samples: AtomicU32::new(0),
+            dsp_load_permille: AtomicU32::new(0),
+            in_fill_samples: AtomicU32::new(0),
         }
     }
 
@@ -538,6 +542,14 @@ impl Meters {
 
     pub fn dropped_monitor_blocks(&self) -> u32 {
         self.dropped_monitor_blocks.load(Ordering::Relaxed)
+    }
+
+    pub fn dsp_load_percent(&self) -> f32 {
+        self.dsp_load_permille.load(Ordering::Relaxed) as f32 / 10.0
+    }
+
+    pub fn in_fill_samples(&self) -> u32 {
+        self.in_fill_samples.load(Ordering::Relaxed)
     }
 
 }
