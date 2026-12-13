@@ -124,6 +124,8 @@ struct VoiceParams {
     open_db: f32,
     agc_enabled: bool,
     agc_target_db: f32,
+    dfn3: bool,
+    atten_lim_db: f32,
 }
 
 struct PendingFrame {
@@ -149,6 +151,8 @@ struct NoiseMix {
     vad: f32,
     gate_open: bool,
     agc_hold_frames: u32,
+    dfn3: Option<crate::dfn3::Dfn3Bridge>,
+    dfn3_last_try: Option<std::time::Instant>,
 }
 
 impl NoiseMix {
@@ -167,6 +171,8 @@ impl NoiseMix {
             vad: 0.0,
             gate_open: false,
             agc_hold_frames: 0,
+            dfn3: None,
+            dfn3_last_try: None,
         }
     }
 
@@ -230,6 +236,7 @@ impl NoiseMix {
         let gate_release = 1.0 - (-(1.0_f32 / 48_000.0) / 0.060_f32).exp();
         let agc_down = 1.0 - (-0.010_f32 / 0.080_f32).exp();
         let agc_up = 1.0 - (-0.010_f32 / 1.500_f32).exp();
+        let agc_decay = 1.0 - (-0.010_f32 / 0.400_f32).exp();
         let user_mix = vp.mix.clamp(0.0, 1.0);
         if !vp.enabled {
             self.pending = None;
@@ -244,11 +251,18 @@ impl NoiseMix {
             dry_power /= RN_FRAME as f32;
             let input_db = self.detector_step(dry_power, open_db, close_db);
             let agc_start = db_to_linear(self.agc_db);
-            if vp.agc_enabled && self.gate_state && input_db >= -50.0 {
-                let target_db = (vp.agc_target_db - input_db).clamp(-12.0, 12.0);
-                if target_db <= self.agc_db || self.agc_hold_frames == 0 {
-                    let alpha = if target_db < self.agc_db { agc_down } else { agc_up };
-                    self.agc_db += alpha * (target_db - self.agc_db);
+            if vp.agc_enabled {
+                if self.gate_state {
+                    if input_db >= -50.0 {
+                        let target_db = (vp.agc_target_db - input_db).clamp(-12.0, 12.0);
+                        let rise_blocked = input_db < open_db + 4.0;
+                        if target_db <= self.agc_db || (self.agc_hold_frames == 0 && !rise_blocked) {
+                            let alpha = if target_db < self.agc_db { agc_down } else { agc_up };
+                            self.agc_db += alpha * (target_db - self.agc_db);
+                        }
+                    }
+                } else {
+                    self.agc_db += agc_decay * (0.0 - self.agc_db);
                 }
             }
             let agc_end = db_to_linear(self.agc_db);
@@ -278,14 +292,34 @@ impl NoiseMix {
         }
         let dry = self.delayed_dry;
         self.delayed_dry = input;
-        let mut pcm = [0.0f32; RN_FRAME];
-        for i in 0..RN_FRAME {
-            pcm[i] = input[i].clamp(-1.0, 1.0) * 32768.0;
-        }
         let mut wet = [0.0f32; RN_FRAME];
-        let vad_now = self.state.process_frame(&mut wet, &pcm);
-        for s in wet.iter_mut() {
-            *s /= 32768.0;
+        let mut vad_now = 0.0f32;
+        let mut dfn3_used = false;
+        if vp.dfn3 {
+            wet.copy_from_slice(&dry);
+            if let Some(bridge) = &mut self.dfn3 {
+                if bridge.available.load(Ordering::Relaxed) {
+                    bridge.set_atten_db(vp.atten_lim_db);
+                    let mut frame_in = [0.0f32; crate::dfn3::DFN3_FRAME];
+                    frame_in.copy_from_slice(&input);
+                    let _ = bridge.push_frame(&frame_in);
+                    let mut frame_out = [0.0f32; crate::dfn3::DFN3_FRAME];
+                    if bridge.pop_frame(&mut frame_out) {
+                        wet.copy_from_slice(&frame_out);
+                        dfn3_used = true;
+                    }
+                }
+            }
+        }
+        if !dfn3_used {
+            let mut pcm = [0.0f32; RN_FRAME];
+            for i in 0..RN_FRAME {
+                pcm[i] = input[i].clamp(-1.0, 1.0) * 32768.0;
+            }
+            vad_now = self.state.process_frame(&mut wet, &pcm);
+            for s in wet.iter_mut() {
+                *s /= 32768.0;
+            }
         }
         let mut dry_power = 0.0f32;
         let mut residual_power = 0.0f32;
@@ -298,7 +332,7 @@ impl NoiseMix {
         residual_power /= RN_FRAME as f32;
         let input_db = self.detector_step(dry_power, open_db, close_db);
         let rho = 1.0 - 10.0_f32.powf(-1.0 / 20.0);
-        let wet_cap = if self.gate_state {
+        let wet_cap = if self.gate_state && input_db >= open_db + 6.0 {
             (rho * (dry_power / residual_power.max(1.0e-20)).sqrt()).min(user_mix)
         } else {
             user_mix
@@ -321,11 +355,18 @@ impl NoiseMix {
         let wet_start = self.wet_gain;
         let wet_end = (self.wet_gain + 0.04).min(done.wet_cap).min(wet_cap);
         let agc_start = db_to_linear(self.agc_db);
-        if vp.agc_enabled && done.open && done.input_db >= -50.0 {
-            let target_db = (vp.agc_target_db - done.input_db).clamp(-12.0, 12.0);
-            if target_db <= self.agc_db || self.agc_hold_frames == 0 {
-                let alpha = if target_db < self.agc_db { agc_down } else { agc_up };
-                self.agc_db += alpha * (target_db - self.agc_db);
+        if vp.agc_enabled {
+            if done.open {
+                if done.input_db >= -50.0 {
+                    let target_db = (vp.agc_target_db - done.input_db).clamp(-12.0, 12.0);
+                    let rise_blocked = done.input_db < open_db + 4.0;
+                    if target_db <= self.agc_db || (self.agc_hold_frames == 0 && !rise_blocked) {
+                        let alpha = if target_db < self.agc_db { agc_down } else { agc_up };
+                        self.agc_db += alpha * (target_db - self.agc_db);
+                    }
+                }
+            } else {
+                self.agc_db += agc_decay * (0.0 - self.agc_db);
             }
         }
         let agc_end = db_to_linear(self.agc_db);
@@ -772,6 +813,22 @@ impl Processor {
         let comp_atk = time_coeff(p.comp_attack_ms);
         let comp_rel = time_coeff(p.comp_release_ms);
         let makeup = db_to_linear(p.comp_makeup_db);
+        if p.denoiser_kind > 0.5 {
+            let bridge_failed = self.rn.dfn3.as_ref().map(|b| b.failed.load(Ordering::Relaxed)).unwrap_or(false);
+            if bridge_failed {
+                self.rn.dfn3 = None;
+            }
+            if self.rn.dfn3.is_none() && crate::state::dfn3_model_exists() {
+                let retry_due = match self.rn.dfn3_last_try {
+                    Some(at) => at.elapsed() >= std::time::Duration::from_secs(5),
+                    None => true,
+                };
+                if retry_due {
+                    self.rn.dfn3_last_try = Some(std::time::Instant::now());
+                    self.rn.dfn3 = Some(crate::dfn3::Dfn3Bridge::spawn(crate::state::dfn3_model_path()));
+                }
+            }
+        }
         let vp = VoiceParams {
             enabled: p.noise_enabled,
             mix: p.noise_mix,
@@ -779,6 +836,8 @@ impl Processor {
             open_db: p.gate_threshold_db,
             agc_enabled: p.agc_enabled,
             agc_target_db: p.agc_target_db,
+            dfn3: p.denoiser_kind > 0.5,
+            atten_lim_db: p.atten_lim_db,
         };
         let targets: [EqBand; 5] = [
             EqBand { kind: EqKind::LowShelf, frequency: f64::from(p.low_shelf_freq), gain_db: f64::from(p.low_shelf_gain_db), width: f64::from(p.low_shelf_s), enabled: p.low_shelf_enabled },
@@ -884,6 +943,8 @@ mod tests {
             open_db: -42.0,
             agc_enabled: false,
             agc_target_db: -18.0,
+            dfn3: false,
+            atten_lim_db: 100.0,
         }
     }
 

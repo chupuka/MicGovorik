@@ -4,6 +4,7 @@ mod audio;
 mod calibration;
 mod soundpad;
 mod dsp;
+mod dfn3;
 mod state;
 mod tray;
 mod ui;

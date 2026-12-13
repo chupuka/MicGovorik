@@ -2,10 +2,10 @@ use crate::audio::{enumerate_devices, pick_vbcable_input, AudioEngine};
 use crate::soundpad::{HotkeyTarget, PadControl, PadStatus, PlayMode, PAD_COUNT};
 use crate::state::{
     autostart_in_tray_enabled, cascade_db, config_path, eq_coefficients, factory_presets, linear_to_db, load_config, load_user_presets,
-    save_config, save_user_presets, set_autostart_in_tray, spawn_config_saver, Config, Meters, MicProfile, PresetCategory, SharedParams, UserPreset,
+    save_config, save_user_presets, set_autostart_in_tray, spawn_config_saver, Config, DenoiserKind, Meters, MicProfile, PresetCategory, SharedParams, UserPreset,
 };
 use crate::tray::{TrayAction, TrayController};
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -141,6 +141,8 @@ pub struct VoiceApp {
     sp_featured: Option<usize>,
     sp_prev_active: [bool; PAD_COUNT],
     tray_command: Arc<AtomicU8>,
+    dfn3_dl_state: Arc<AtomicU8>,
+    dfn3_dl_percent: Arc<AtomicU32>,
     exit_deadline: Option<Instant>,
     last_window_pos: Option<[f32; 2]>,
     window_pos_at: Option<Instant>,
@@ -1241,6 +1243,8 @@ impl VoiceApp {
         let user_presets = load_user_presets();
         crate::tray::capture_main_hwnd();
         let tray_command = Arc::new(AtomicU8::new(0));
+        let dfn3_dl_state = Arc::new(AtomicU8::new(0));
+        let dfn3_dl_percent = Arc::new(AtomicU32::new(0));
         let tray = TrayController::new(cc.egui_ctx.clone(), tray_command.clone());
         let snap0 = soundpad.pad_snapshot(0);
         let sp_name0 = snap0.name.clone();
@@ -1289,6 +1293,8 @@ impl VoiceApp {
             fft_in: FftAnalyzer::new(),
             tray,
             tray_command,
+            dfn3_dl_state,
+            dfn3_dl_percent,
             tray_hidden: start_hidden,
             exit_requested: false,
             last_tray_mode: 0,
@@ -1532,6 +1538,7 @@ impl VoiceApp {
             self.config.gate_threshold_db = mic_profile.gate_open_db.clamp(-70.0, -10.0);
             self.config.noise_mix = mic_profile.rnnoise_mix.clamp(0.0, 1.0);
             self.config.hp_freq = self.config.hp_freq.max(mic_profile.high_pass_hz.clamp(20.0, 500.0));
+            self.config.denoiser = mic_profile.denoiser;
         }
         self.shared.apply(&self.config);
         self.dirty = true;
@@ -1624,6 +1631,7 @@ impl VoiceApp {
             let calib_mix = self.config.noise_mix;
             let calib_hp_hz = self.config.hp_freq;
             let calib_lock = self.config.mic_profile.lock_to_presets;
+            let calib_denoiser = self.config.denoiser;
             let calib_device = self.config.input_device.clone().unwrap_or_default();
             self.config.mic_profile = MicProfile {
                 calibrated: true,
@@ -1634,6 +1642,7 @@ impl VoiceApp {
                 rnnoise_mix: calib_mix,
                 high_pass_hz: calib_hp_hz,
                 lock_to_presets: calib_lock,
+                denoiser: calib_denoiser,
             };
             self.calib_info_text = format!(
                 "SNR {:.1} dB · шум {:.1} dB · гейт {:.1}/{:.1} dB",
@@ -2770,7 +2779,7 @@ impl VoiceApp {
             }
             let w = ui.available_width();
             {
-                let (r, _r1) = ui.allocate_exact_size(egui::vec2(w, 424.0), egui::Sense::hover());
+                let (r, _r1) = ui.allocate_exact_size(egui::vec2(w, 492.0), egui::Sense::hover());
                 let noise_on = self.config.noise_enabled;
                 let (mut body, ch) = begin_card(ui, r, "Очистка", C_CYAN, noise_on, Some(&mut self.config.noise_enabled), None);
                 if ch {
@@ -2783,8 +2792,43 @@ impl VoiceApp {
                 let prev_profile_hp = self.config.hp_freq;
                 let prev_profile_gate = self.config.gate_threshold_db;
                 cfg_slider(&mut body, &mut self.dirty, "rk_input_gain", &mut self.config.input_gain_db, -24.0..=36.0, 0.0, "Input Gain", "dB", bw, slot);
+                {
+                    let mut denoiser_rn = self.config.denoiser == DenoiserKind::RnNoise;
+                    body.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing = egui::vec2(8.0, 0.0);
+                        if glass_btn(ui, "RNNoise", egui::vec2(110.0, 26.0), if denoiser_rn { 1 } else { 0 }, true).clicked() {
+                            denoiser_rn = true;
+                        }
+                        if glass_btn(ui, "DeepFilter3", egui::vec2(130.0, 26.0), if denoiser_rn { 0 } else { 1 }, true).clicked() {
+                            denoiser_rn = false;
+                        }
+                    });
+                    let want_dfn3 = !denoiser_rn;
+                    let current_dfn3 = self.config.denoiser == DenoiserKind::DeepFilter3;
+                    if want_dfn3 != current_dfn3 {
+                        self.config.denoiser = if want_dfn3 { DenoiserKind::DeepFilter3 } else { DenoiserKind::RnNoise };
+                        self.touch();
+                    }
+                }
+                {
+                    let dl_state = self.dfn3_dl_state.load(Ordering::Relaxed);
+                    let dl_pct = self.dfn3_dl_percent.load(Ordering::Relaxed);
+                    let model_ready = crate::state::dfn3_model_exists();
+                    let (dl_label, dl_enabled) = if dl_state == 1 {
+                        (format!("Загрузка DeepFilter3… {dl_pct}%"), false)
+                    } else if model_ready {
+                        (String::from("DeepFilter3 загружен"), false)
+                    } else if dl_state == 3 {
+                        (String::from("Повторить загрузку DeepFilter3"), true)
+                    } else {
+                        (String::from("Скачать DeepFilter3"), true)
+                    };
+                    if glass_btn(&mut body, &dl_label, egui::vec2(bw, 28.0), 0, dl_enabled).clicked() {
+                        crate::dfn3::start_model_download(self.dfn3_dl_state.clone(), self.dfn3_dl_percent.clone());
+                    }
+                }
                 let mut mix_pct = self.config.noise_mix * 100.0;
-                if neon_slider(&mut body, "rk_noise_mix", &mut mix_pct, 0.0..=100.0, 65.0, "RNNoise", "%", bw, slot) {
+                if neon_slider(&mut body, "rk_noise_mix", &mut mix_pct, 0.0..=100.0, 65.0, "Шумодав", "%", bw, slot) {
                     self.config.noise_mix = (mix_pct / 100.0).clamp(0.0, 1.0);
                     self.dirty = true;
                 }

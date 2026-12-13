@@ -190,6 +190,13 @@ pub enum PresetCategory {
     Fun,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum DenoiserKind {
+    RnNoise,
+    #[default]
+    DeepFilter3,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct MicProfile {
@@ -201,6 +208,7 @@ pub struct MicProfile {
     pub rnnoise_mix: f32,
     pub high_pass_hz: f32,
     pub lock_to_presets: bool,
+    pub denoiser: DenoiserKind,
 }
 
 impl Default for MicProfile {
@@ -214,6 +222,7 @@ impl Default for MicProfile {
             rnnoise_mix: 0.65,
             high_pass_hz: 85.0,
             lock_to_presets: true,
+            denoiser: DenoiserKind::DeepFilter3,
         }
     }
 }
@@ -326,6 +335,8 @@ pub struct Config {
     pub default_voice_preset: Option<String>,
     #[serde(default)]
     pub preset_hotkeys: std::collections::BTreeMap<String, String>,
+    #[serde(default)]
+    pub denoiser: DenoiserKind,
 }
 
 impl Default for Config {
@@ -398,6 +409,7 @@ impl Default for Config {
             start_in_tray: false,
             default_voice_preset: default_voice_preset_name(),
             preset_hotkeys: std::collections::BTreeMap::new(),
+            denoiser: DenoiserKind::DeepFilter3,
         }
     }
 }
@@ -521,6 +533,18 @@ pub fn sounds_dir_path() -> PathBuf {
     app_data_dir().join("sounds")
 }
 
+pub fn dfn3_dir_path() -> PathBuf {
+    app_data_dir().join("models").join("dfn3")
+}
+
+pub fn dfn3_model_path() -> PathBuf {
+    dfn3_dir_path().join("DeepFilterNet3_onnx.tar.gz")
+}
+
+pub fn dfn3_model_exists() -> bool {
+    dfn3_model_path().is_file()
+}
+
 pub fn ensure_sounds_dir() -> std::io::Result<PathBuf> {
     let dir = sounds_dir_path();
     std::fs::create_dir_all(&dir)?;
@@ -633,14 +657,22 @@ fn load_f32(a: &AtomicU32) -> f32 {
     f32::from_bits(a.load(Ordering::Relaxed))
 }
 
+fn atten_lim_db_from_mix(mix: f32) -> f32 {
+    if mix >= 0.95 {
+        100.0
+    } else {
+        mix.clamp(0.0, 1.0) * 100.0
+    }
+}
+
 macro_rules! dsp_shared {
     (bools: [$($b:ident),+ $(,)?], floats: [$($f:ident),+ $(,)?], extra_bools: [$($xb:ident),+ $(,)?], extra_floats: [$($xf:ident),+ $(,)?]) => {
         #[derive(Clone, Copy, Debug)]
-        pub struct DspParams { $(pub $b: bool,)+ $(pub $f: f32,)+ }
-        pub struct SharedParams { $(pub $b: AtomicBool,)+ $(pub $xb: AtomicBool,)+ $(pub $f: AtomicU32,)+ $(pub $xf: AtomicU32,)+ }
+        pub struct DspParams { $(pub $b: bool,)+ $(pub $f: f32,)+ pub atten_lim_db: f32, pub denoiser_kind: f32, }
+        pub struct SharedParams { $(pub $b: AtomicBool,)+ $(pub $xb: AtomicBool,)+ $(pub $f: AtomicU32,)+ $(pub $xf: AtomicU32,)+ pub atten_lim_db: AtomicU32, pub denoiser_kind: AtomicU32, }
         impl SharedParams {
             pub fn new(config: &Config) -> Self {
-                let shared = Self { $($b: AtomicBool::new(false),)+ $($xb: AtomicBool::new(false),)+ $($f: AtomicU32::new(0),)+ $($xf: AtomicU32::new(0),)+ };
+                let shared = Self { $($b: AtomicBool::new(false),)+ $($xb: AtomicBool::new(false),)+ $($f: AtomicU32::new(0),)+ $($xf: AtomicU32::new(0),)+ atten_lim_db: AtomicU32::new(0), denoiser_kind: AtomicU32::new(0), };
                 shared.apply(config);
                 shared
             }
@@ -649,9 +681,11 @@ macro_rules! dsp_shared {
                 $(store_f32(&self.$f, c.$f);)+
                 $(self.$xb.store(c.$xb, Ordering::Relaxed);)+
                 $(store_f32(&self.$xf, c.$xf);)+
+                store_f32(&self.atten_lim_db, atten_lim_db_from_mix(c.noise_mix));
+                store_f32(&self.denoiser_kind, if c.denoiser == DenoiserKind::DeepFilter3 { 1.0 } else { 0.0 });
             }
             pub fn snapshot(&self) -> DspParams {
-                DspParams { $($b: self.$b.load(Ordering::Relaxed),)+ $($f: load_f32(&self.$f),)+ }
+                DspParams { $($b: self.$b.load(Ordering::Relaxed),)+ $($f: load_f32(&self.$f),)+ atten_lim_db: load_f32(&self.atten_lim_db), denoiser_kind: load_f32(&self.denoiser_kind), }
             }
         }
     };

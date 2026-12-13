@@ -1,6 +1,6 @@
 [package]
 name = "micgovorik"
-version = "0.4.6"
+version = "0.4.7"
 edition = "2024"
 
 [dependencies]
@@ -21,6 +21,8 @@ rfd = "0.15"
 global-hotkey = "0.7"
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Registry", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging"] }
 ureq = { version = "2", features = ["tls"] }
+deep_filter = { path = "vendor/deep_filter", default-features = false, features = ["tract"] }
+ndarray = "0.16"
 
 [build-dependencies]
 winres = "0.1"
