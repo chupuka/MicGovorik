@@ -128,7 +128,7 @@ pub struct VoiceApp {
 }
 
 const FFT_SIZE: usize = 2048;
-const SPECTRUM_BARS: usize = 48;
+const SPECTRUM_BARS: usize = 56;
 
 struct FftAnalyzer {
     plan: Arc<dyn rustfft::Fft<f32>>,
@@ -658,18 +658,34 @@ fn eq_curve(ui: &mut egui::Ui, rect: egui::Rect, cfg: &mut Config) -> bool {
     changed
 }
 
+fn smooth_bars(src: &[f32]) -> [f32; 56] {
+    let mut a = [0.0f32; 56];
+    for i in 0..56.min(src.len()) {
+        a[i] = src[i].clamp(0.0, 1.0);
+    }
+    for _ in 0..2 {
+        let mut b = a;
+        for i in 0usize..56 {
+            let p = a[i.saturating_sub(1)];
+            let nx = a[(i + 1).min(55)];
+            b[i] = 0.25 * p + 0.5 * a[i] + 0.25 * nx;
+        }
+        a = b;
+    }
+    a
+}
+
 fn draw_spectrum(painter: &egui::Painter, rect: egui::Rect, levels: &[f32], _peaks: &[f32], in_levels: &[f32]) {
     painter.rect_filled(rect, 10.0, rgba(8, 10, 16, 190));
     painter.rect_stroke(rect, 10.0, egui::Stroke::new(1.0, rgba(255, 255, 255, 16)), egui::StrokeKind::Inside);
-    let n = levels.len();
-    if n == 0 || rect.height() < 12.0 {
+    if rect.height() < 12.0 {
         return;
     }
     let grid_top = rect.top() + 6.0;
     let grid_bottom = rect.bottom() - 16.0;
     let usable_h = (grid_bottom - grid_top).max(8.0);
     let x0 = rect.left() + 26.0;
-    let plot_w = (rect.width() - 34.0).max(10.0);
+    let plot_w = (rect.width() - 34.0).max(20.0);
     for db in [-60.0f32, -40.0, -20.0, 0.0] {
         let frac = ((db + 75.0) / 75.0).clamp(0.0, 1.0);
         let y = grid_bottom - frac * usable_h;
@@ -683,43 +699,56 @@ fn draw_spectrum(painter: &egui::Painter, rect: egui::Rect, levels: &[f32], _pea
         painter.line_segment([egui::pos2(x, grid_top), egui::pos2(x, grid_bottom)], egui::Stroke::new(1.0, rgba(255, 255, 255, 16)));
         painter.text(egui::pos2(x, rect.bottom() - 4.0), egui::Align2::CENTER_BOTTOM, label, egui::FontId::proportional(9.0), C_MUTED);
     }
-    let bw = plot_w / n as f32;
-    if !in_levels.is_empty() {
-        for i in 0..n.saturating_sub(1) {
-            if i + 1 < in_levels.len() {
-                let y1 = grid_bottom - in_levels[i].clamp(0.0, 1.0) * usable_h;
-                let y2 = grid_bottom - in_levels[i + 1].clamp(0.0, 1.0) * usable_h;
-                let p1 = egui::pos2(x0 + (i as f32 + 0.5) * bw, y1);
-                let p2 = egui::pos2(x0 + (i as f32 + 1.5) * bw, y2);
-                painter.line_segment([p1, p2], egui::Stroke::new(1.5, rgba(167, 139, 250, 110)));
+    let sm = smooth_bars(levels);
+    let sm_in = smooth_bars(in_levels);
+    let gap = 1.5f32;
+    let bw = ((plot_w - gap * 55.0) / 56.0).max(1.0);
+    let point_at = |idx: usize, arr: &[f32; 56]| -> egui::Pos2 {
+        let ci = idx.min(55);
+        egui::pos2(x0 + (ci as f32 + 0.5) * (bw + gap), grid_bottom - arr[ci] * usable_h)
+    };
+    for i in 0..55 {
+        painter.line_segment([point_at(i, &sm_in), point_at(i + 1, &sm_in)], egui::Stroke::new(1.5, rgba(167, 139, 250, 100)));
+    }
+    let c_top = egui::Color32::from_rgb(56, 189, 248);
+    let c_bot = egui::Color32::from_rgb(49, 46, 129);
+    let slices = 10usize;
+    for i in 0..56 {
+        let h = sm[i] * usable_h;
+        if h < 1.5 {
+            continue;
+        }
+        let x = x0 + (i as f32) * (bw + gap);
+        let seg_h = h / slices as f32;
+        for s in 0..slices {
+            let frac = (s as f32 + 0.5) / slices as f32;
+            let col = mixc(c_bot, c_top, frac.powf(1.15));
+            let y_top = grid_bottom - (s as f32 + 1.0) * seg_h;
+            let seg = egui::Rect::from_min_size(egui::pos2(x, y_top), egui::vec2(bw, seg_h + 0.6));
+            if s + 1 == slices {
+                painter.rect_filled(seg, egui::CornerRadius { nw: 3, ne: 3, sw: 0, se: 0 }, with_alpha(col, 240));
+            } else {
+                painter.rect_filled(seg, 0.0, with_alpha(col, 240));
             }
         }
     }
-    let mut verts: Vec<egui::epaint::Vertex> = Vec::with_capacity(n * 2);
-    let mut idx: Vec<u32> = Vec::with_capacity(n.saturating_sub(1) * 6);
-    for i in 0..n {
-        let lvl = levels[i].clamp(0.0, 1.0);
-        let cx = x0 + (i as f32 + 0.5) * bw;
-        let top_y = grid_bottom - lvl * usable_h;
-        verts.push(egui::epaint::Vertex::untextured(egui::pos2(cx, top_y), rgba(56, 189, 248, 120)));
-        verts.push(egui::epaint::Vertex::untextured(egui::pos2(cx, grid_bottom), rgba(56, 189, 248, 0)));
-        if i + 1 < n {
-            let a = (2 * i) as u32;
-            idx.extend_from_slice(&[a, a + 2, a + 1, a + 1, a + 2, a + 3]);
+    for i in 0usize..55 {
+        let p0 = point_at(i.saturating_sub(1), &sm);
+        let p1 = point_at(i, &sm);
+        let p2 = point_at(i + 1, &sm);
+        let p3 = point_at((i + 2).min(55), &sm);
+        let steps = 4;
+        let mut prev_pt = p1;
+        for s in 1..=steps {
+            let t = s as f32 / steps as f32;
+            let t2 = t * t;
+            let t3 = t2 * t;
+            let x = 0.5 * ((2.0 * p1.x) + (-p0.x + p2.x) * t + (2.0 * p0.x - 5.0 * p1.x + 4.0 * p2.x - p3.x) * t2 + (-p0.x + 3.0 * p1.x - 3.0 * p2.x + p3.x) * t3);
+            let y = 0.5 * ((2.0 * p1.y) + (-p0.y + p2.y) * t + (2.0 * p0.y - 5.0 * p1.y + 4.0 * p2.y - p3.y) * t2 + (-p0.y + 3.0 * p1.y - 3.0 * p2.y + p3.y) * t3);
+            let cur = egui::pos2(x, y);
+            painter.line_segment([prev_pt, cur], egui::Stroke::new(1.5, rgba(125, 211, 252, 110)));
+            prev_pt = cur;
         }
-    }
-    let mesh = egui::epaint::Mesh {
-        indices: idx,
-        vertices: verts,
-        texture_id: egui::epaint::TextureId::default(),
-    };
-    painter.add(egui::Shape::mesh(Arc::new(mesh)));
-    for i in 0..n.saturating_sub(1) {
-        let y1 = grid_bottom - levels[i].clamp(0.0, 1.0) * usable_h;
-        let y2 = grid_bottom - levels[i + 1].clamp(0.0, 1.0) * usable_h;
-        let p1 = egui::pos2(x0 + (i as f32 + 0.5) * bw, y1);
-        let p2 = egui::pos2(x0 + (i as f32 + 1.5) * bw, y2);
-        painter.line_segment([p1, p2], egui::Stroke::new(2.0, C_ACCENT));
     }
 }
 
@@ -1273,15 +1302,12 @@ impl VoiceApp {
         let out_err = self.engine.out_error.load(Ordering::Relaxed);
         let is_vb = self.config.output_device.as_deref().map(is_vbcable_input_device).unwrap_or(false);
         let rate_khz = (self.engine.ui_input_rate.max(1000) / 1000).max(1);
-        let same_out_mon = self.config.output_device == self.config.monitor_device;
-        let (pill_text, pill_col) = if (in_err || out_err) && !(same_out_mon && self.engine.main_ok) {
-            ("Ошибка потока".to_string(), C_RED)
-        } else if self.engine.main_ok && (is_vb || same_out_mon) {
+        let (pill_text, pill_col) = if self.engine.main_ok {
             (format!("{rate_khz} kHz • Активен"), C_MINT)
+        } else if in_err || out_err {
+            ("Ошибка потока".to_string(), C_RED)
         } else if !is_vb {
             ("Нет VB-CABLE".to_string(), C_AMBER)
-        } else if self.engine.main_ok {
-            (format!("{rate_khz} kHz • Активен"), C_MINT)
         } else {
             ("Остановлен".to_string(), C_MUTED)
         };
