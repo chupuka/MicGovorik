@@ -2,7 +2,7 @@ use crate::audio::{enumerate_devices, is_vbcable_input_device, pick_vbcable_inpu
 use crate::soundpad::{HotkeyTarget, PadControl, PadStatus, PlayMode, PAD_COUNT};
 use crate::state::{
     config_path, factory_presets, linear_to_db, load_config, load_user_presets, save_config,
-    save_user_presets, Config, Meters, SharedParams, UserPreset,
+    save_user_presets, spawn_config_saver, Config, Meters, SharedParams, UserPreset,
 };
 use crate::tray::{TrayAction, TrayController};
 use std::sync::atomic::Ordering;
@@ -111,7 +111,10 @@ pub struct VoiceApp {
     saved_config: Config,
     prev_config: Config,
     last_change: Instant,
+    last_send: Instant,
+    save_tx: std::sync::mpsc::Sender<Config>,
     instant_save: bool,
+    fft_accum: f32,
     soundpad: Arc<PadControl>,
     sp_selected: usize,
     sp_capture: Option<HotkeyTarget>,
@@ -536,7 +539,9 @@ fn begin_card(ui: &mut egui::Ui, rect: egui::Rect, title: &str, _accent: egui::C
             changed = true;
         }
     }
-    let body_rect = egui::Rect::from_min_max(egui::pos2(inner.left(), inner.top() + 26.0), inner.max);
+    let div_y = inner.top() + 24.0;
+    ui.painter().line_segment([egui::pos2(inner.left(), div_y), egui::pos2(inner.right(), div_y)], egui::Stroke::new(1.0, rgba(255, 255, 255, 16)));
+    let body_rect = egui::Rect::from_min_max(egui::pos2(inner.left(), inner.top() + 34.0), inner.max);
     let mut body = ui.new_child(egui::UiBuilder::new().max_rect(body_rect).layout(egui::Layout::top_down(egui::Align::Min)));
     body.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
     (body, changed)
@@ -653,50 +658,69 @@ fn eq_curve(ui: &mut egui::Ui, rect: egui::Rect, cfg: &mut Config) -> bool {
     changed
 }
 
-fn draw_spectrum(painter: &egui::Painter, rect: egui::Rect, levels: &[f32], peaks: &[f32], in_levels: &[f32]) {
+fn draw_spectrum(painter: &egui::Painter, rect: egui::Rect, levels: &[f32], _peaks: &[f32], in_levels: &[f32]) {
     painter.rect_filled(rect, 10.0, rgba(8, 10, 16, 190));
     painter.rect_stroke(rect, 10.0, egui::Stroke::new(1.0, rgba(255, 255, 255, 16)), egui::StrokeKind::Inside);
     let n = levels.len();
     if n == 0 || rect.height() < 12.0 {
         return;
     }
-    for (freq, label) in [(100.0f32, "100"), (200.0, "200"), (400.0, "400"), (800.0, "800"), (1600.0, "1.6k"), (3200.0, "3.2k"), (6400.0, "6.4k"), (12800.0, "12.8k")] {
-        let x = eq_x(rect, freq);
-        painter.line_segment([egui::pos2(x, rect.top() + 6.0), egui::pos2(x, rect.bottom() - 16.0)], egui::Stroke::new(1.0, rgba(255, 255, 255, 18)));
+    let grid_top = rect.top() + 6.0;
+    let grid_bottom = rect.bottom() - 16.0;
+    let usable_h = (grid_bottom - grid_top).max(8.0);
+    let x0 = rect.left() + 26.0;
+    let plot_w = (rect.width() - 34.0).max(10.0);
+    for db in [-60.0f32, -40.0, -20.0, 0.0] {
+        let frac = ((db + 75.0) / 75.0).clamp(0.0, 1.0);
+        let y = grid_bottom - frac * usable_h;
+        let alpha = if db == 0.0 { 34 } else { 18 };
+        painter.line_segment([egui::pos2(x0, y), egui::pos2(rect.right() - 8.0, y)], egui::Stroke::new(1.0, rgba(255, 255, 255, alpha)));
+        painter.text(egui::pos2(rect.left() + 3.0, y), egui::Align2::LEFT_CENTER, format!("{db:.0}"), egui::FontId::proportional(9.0), C_MUTED);
+    }
+    for (freq, label) in [(100.0f32, "100"), (500.0, "500"), (1000.0, "1k"), (4000.0, "4k"), (12000.0, "12k")] {
+        let t = ((freq.ln() - 40.0f32.ln()) / (16000.0f32.ln() - 40.0f32.ln())).clamp(0.0, 1.0);
+        let x = x0 + t * plot_w;
+        painter.line_segment([egui::pos2(x, grid_top), egui::pos2(x, grid_bottom)], egui::Stroke::new(1.0, rgba(255, 255, 255, 16)));
         painter.text(egui::pos2(x, rect.bottom() - 4.0), egui::Align2::CENTER_BOTTOM, label, egui::FontId::proportional(9.0), C_MUTED);
     }
-    let gap = 2.0f32;
-    let bw = ((rect.width() - 16.0 - gap * ((n - 1) as f32)) / (n as f32)).max(1.0);
-    let x0 = rect.left() + 8.0;
-    let base_y = rect.bottom() - 16.0;
-    let usable_h = (base_y - rect.top() - 8.0).max(8.0);
-    for i in 0..n {
-        if i < in_levels.len() {
-            let ih = in_levels[i].clamp(0.0, 1.0) * usable_h;
-            if ih > 1.0 {
-                let x = x0 + (i as f32) * (bw + gap);
-                painter.rect_filled(egui::Rect::from_min_size(egui::pos2(x, base_y - ih), egui::vec2(bw, ih)), 1.5, rgba(167, 139, 250, 84));
+    let bw = plot_w / n as f32;
+    if !in_levels.is_empty() {
+        for i in 0..n.saturating_sub(1) {
+            if i + 1 < in_levels.len() {
+                let y1 = grid_bottom - in_levels[i].clamp(0.0, 1.0) * usable_h;
+                let y2 = grid_bottom - in_levels[i + 1].clamp(0.0, 1.0) * usable_h;
+                let p1 = egui::pos2(x0 + (i as f32 + 0.5) * bw, y1);
+                let p2 = egui::pos2(x0 + (i as f32 + 1.5) * bw, y2);
+                painter.line_segment([p1, p2], egui::Stroke::new(1.5, rgba(167, 139, 250, 110)));
             }
         }
     }
+    let mut verts: Vec<egui::epaint::Vertex> = Vec::with_capacity(n * 2);
+    let mut idx: Vec<u32> = Vec::with_capacity(n.saturating_sub(1) * 6);
     for i in 0..n {
-        let t = i as f32 / ((n - 1) as f32).max(1.0);
-        let x = x0 + (i as f32) * (bw + gap);
         let lvl = levels[i].clamp(0.0, 1.0);
-        let h = lvl * usable_h;
-        if h > 1.0 {
-            let bar = egui::Rect::from_min_size(egui::pos2(x, base_y - h), egui::vec2(bw, h));
-            painter.rect_filled(bar, 1.5, with_alpha(grad3(t), 235));
-        }
-        if i < peaks.len() {
-            let ph = peaks[i].clamp(0.0, 1.0) * usable_h;
-            if ph > 1.0 {
-                let y = base_y - ph;
-                painter.line_segment([egui::pos2(x, y), egui::pos2(x + bw, y)], egui::Stroke::new(1.6, rgba(255, 255, 255, 220)));
-            }
+        let cx = x0 + (i as f32 + 0.5) * bw;
+        let top_y = grid_bottom - lvl * usable_h;
+        verts.push(egui::epaint::Vertex::untextured(egui::pos2(cx, top_y), rgba(56, 189, 248, 120)));
+        verts.push(egui::epaint::Vertex::untextured(egui::pos2(cx, grid_bottom), rgba(56, 189, 248, 0)));
+        if i + 1 < n {
+            let a = (2 * i) as u32;
+            idx.extend_from_slice(&[a, a + 2, a + 1, a + 1, a + 2, a + 3]);
         }
     }
-    painter.line_segment([egui::pos2(rect.left() + 6.0, base_y), egui::pos2(rect.right() - 6.0, base_y)], egui::Stroke::new(1.0, rgba(255, 255, 255, 36)));
+    let mesh = egui::epaint::Mesh {
+        indices: idx,
+        vertices: verts,
+        texture_id: egui::epaint::TextureId::default(),
+    };
+    painter.add(egui::Shape::mesh(Arc::new(mesh)));
+    for i in 0..n.saturating_sub(1) {
+        let y1 = grid_bottom - levels[i].clamp(0.0, 1.0) * usable_h;
+        let y2 = grid_bottom - levels[i + 1].clamp(0.0, 1.0) * usable_h;
+        let p1 = egui::pos2(x0 + (i as f32 + 0.5) * bw, y1);
+        let p2 = egui::pos2(x0 + (i as f32 + 1.5) * bw, y2);
+        painter.line_segment([p1, p2], egui::Stroke::new(2.0, C_ACCENT));
+    }
 }
 
 fn draw_wave(painter: &egui::Painter, rect: egui::Rect, input: &[f32], output: &[f32]) {
@@ -916,6 +940,7 @@ impl VoiceApp {
         let saved_config = config.clone();
         let prev_config = config.clone();
         let bg_texture = make_bg_texture(&cc.egui_ctx);
+        let save_tx = spawn_config_saver();
         Self {
             config,
             shared,
@@ -957,7 +982,10 @@ impl VoiceApp {
             saved_config,
             prev_config,
             last_change: Instant::now(),
+            last_send: Instant::now(),
+            save_tx,
             instant_save: false,
+            fft_accum: 0.0,
             soundpad,
             sp_selected: 0,
             sp_capture: None,
@@ -1082,9 +1110,14 @@ impl VoiceApp {
         self.gate_lamp = self.meters.gate_open.load(Ordering::Relaxed);
         self.vad_level = self.meters.noise_vad();
         self.engine.drain_sink();
-        self.fft.process_with_scratch(&self.wave_out, 48000, dt);
-        let in_rate = self.engine.ui_input_rate;
-        self.fft_in.process_with_scratch(&self.wave_in, in_rate, dt);
+        self.fft_accum += dt;
+        if self.fft_accum >= 0.025 {
+            let fft_dt = self.fft_accum;
+            self.fft_accum = 0.0;
+            self.fft.process_with_scratch(&self.wave_out, 48000, fft_dt);
+            let in_rate = self.engine.ui_input_rate;
+            self.fft_in.process_with_scratch(&self.wave_in, in_rate, fft_dt);
+        }
         self.sync_tray_mode();
     }
 
@@ -1157,6 +1190,7 @@ impl VoiceApp {
                     self.config.bypass = !self.config.bypass;
                     self.shared.apply(&self.config);
                     let _ = save_config(&self.config);
+                    let _ = self.save_tx.send(self.config.clone());
                     self.saved_config = self.config.clone();
                     self.prev_config = self.config.clone();
                     self.dirty = false;
@@ -1172,6 +1206,9 @@ impl VoiceApp {
                 }
                 TrayAction::Exit => {
                     let _ = save_config(&self.config);
+                    let _ = self.save_tx.send(self.config.clone());
+                    self.saved_config = self.config.clone();
+                    self.prev_config = self.config.clone();
                     self.exit_requested = true;
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
@@ -1236,8 +1273,11 @@ impl VoiceApp {
         let out_err = self.engine.out_error.load(Ordering::Relaxed);
         let is_vb = self.config.output_device.as_deref().map(is_vbcable_input_device).unwrap_or(false);
         let rate_khz = (self.engine.ui_input_rate.max(1000) / 1000).max(1);
-        let (pill_text, pill_col) = if in_err || out_err {
+        let same_out_mon = self.config.output_device == self.config.monitor_device;
+        let (pill_text, pill_col) = if (in_err || out_err) && !(same_out_mon && self.engine.main_ok) {
             ("Ошибка потока".to_string(), C_RED)
+        } else if self.engine.main_ok && (is_vb || same_out_mon) {
+            (format!("{rate_khz} kHz • Активен"), C_MINT)
         } else if !is_vb {
             ("Нет VB-CABLE".to_string(), C_AMBER)
         } else if self.engine.main_ok {
@@ -1667,7 +1707,7 @@ impl VoiceApp {
             self.instant_save = true;
         }
         let bw = (r1.width() - 24.0).max(60.0);
-        let body_h = (card1_h - 50.0).max(120.0);
+        let body_h = (card1_h - 58.0).max(120.0);
         let slot = ((body_h - 46.0) / 5.0).clamp(36.0, 64.0);
         if neon_slider(&mut body, "input_gain", &mut self.config.input_gain_db, -12.0..=36.0, 0.0, "Input Gain", "dB", bw, slot, C_CYAN, C_INDIGO) {
             self.dirty = true;
@@ -1735,7 +1775,7 @@ impl VoiceApp {
             self.instant_save = true;
         }
         let bw2 = (r2.width() - 24.0).max(60.0);
-        let body2_h = (card2_h - 50.0).max(120.0);
+        let body2_h = (card2_h - 58.0).max(120.0);
         let slot2 = ((body2_h - 26.0) / 5.0).clamp(34.0, 56.0);
         if neon_slider(&mut body2, "comp_thr", &mut self.config.comp_threshold_db, -36.0..=0.0, -18.0, "Threshold", "dB", bw2, slot2, C_CYAN, C_INDIGO) {
             self.dirty = true;
@@ -1768,7 +1808,7 @@ impl VoiceApp {
             self.instant_save = true;
         }
         let bw = (rtop.width() - 24.0).max(60.0);
-        let body_h = (top_h - 50.0).max(120.0);
+        let body_h = (top_h - 58.0).max(120.0);
         let vu_in = self.vu_in_db;
         let vu_in_p = self.vu_in_peak;
         let vu_out = self.vu_out_db;
@@ -1813,7 +1853,7 @@ impl VoiceApp {
             self.dirty = true;
         }
         body2.add_space(8.0);
-        let body2_h = (bot_h - 50.0).max(140.0);
+        let body2_h = (bot_h - 58.0).max(140.0);
         let slot = ((body2_h - 112.0) / 4.0).clamp(34.0, 48.0);
         if neon_slider(&mut body2, "eq_low", &mut self.config.low_shelf_gain_db, -15.0..=15.0, 0.0, "Low", "dB", bw2, slot, C_CYAN, C_PINK) {
             self.dirty = true;
@@ -1837,7 +1877,7 @@ impl VoiceApp {
         let rs = egui::Rect::from_min_size(egui::pos2(rect.left() + cw + 10.0, rect.top()), egui::vec2(cw, chh));
         let rr = egui::Rect::from_min_size(egui::pos2(rect.left(), rect.top() + chh + 10.0), egui::vec2(cw, chh));
         let rv = egui::Rect::from_min_size(egui::pos2(rect.left() + cw + 10.0, rect.top() + chh + 10.0), egui::vec2(cw, chh));
-        let body_h = (chh - 50.0).max(90.0);
+        let _body_h = (chh - 58.0).max(90.0);
         let bw = (cw - 24.0).max(60.0);
         {
             let on = self.config.pitch_enabled;
@@ -1846,8 +1886,7 @@ impl VoiceApp {
                 self.dirty = true;
                 self.instant_save = true;
             }
-            let slot = (body_h / 2.0).clamp(34.0, 56.0);
-            body.add_space(((body_h - 2.0 * slot) * 0.5).max(0.0));
+            let slot = 36.0;
             if neon_slider(&mut body, "pitch_shift", &mut self.config.pitch_semitones, -12.0..=12.0, 0.0, "\u{0421}\u{0434}\u{0432}\u{0438}\u{0433}", "\u{0441}\u{0442}.", bw, slot, C_PITCH, C_PINK) {
                 self.dirty = true;
             }
@@ -1864,8 +1903,7 @@ impl VoiceApp {
                 self.dirty = true;
                 self.instant_save = true;
             }
-            let slot = (body_h / 2.0).clamp(34.0, 56.0);
-            body.add_space(((body_h - 2.0 * slot) * 0.5).max(0.0));
+            let slot = 36.0;
             let mut pct = self.config.saturation_drive * 100.0;
             if neon_slider(&mut body, "sat_drive", &mut pct, 0.0..=100.0, 35.0, "Drive", "%", bw, slot, C_AMBER, egui::Color32::from_rgb(249, 115, 22)) {
                 self.config.saturation_drive = (pct / 100.0).clamp(0.0, 1.0);
@@ -1884,8 +1922,7 @@ impl VoiceApp {
                 self.dirty = true;
                 self.instant_save = true;
             }
-            let slot = ((body_h - 32.0) / 2.0).clamp(34.0, 56.0);
-            body.add_space(((body_h - (2.0 * slot + 32.0)) * 0.5).max(0.0));
+            let slot = 36.0;
             let mut pct = self.config.radio_drive * 100.0;
             if neon_slider(&mut body, "radio_drive", &mut pct, 0.0..=100.0, 60.0, "Drive", "%", bw, slot, C_RADIO, C_REVERB) {
                 self.config.radio_drive = (pct / 100.0).clamp(0.0, 1.0);
@@ -1925,8 +1962,7 @@ impl VoiceApp {
                 self.dirty = true;
                 self.instant_save = true;
             }
-            let slot = (body_h / 3.0).clamp(34.0, 56.0);
-            body.add_space(((body_h - 3.0 * slot) * 0.5).max(0.0));
+            let slot = 36.0;
             let mut pct = self.config.reverb_room_size * 100.0;
             if neon_slider(&mut body, "reverb_room", &mut pct, 0.0..=100.0, 50.0, "Room Size", "%", bw, slot, C_REVERB, C_CYAN) {
                 self.config.reverb_room_size = (pct / 100.0).clamp(0.0, 1.0);
@@ -2095,13 +2131,21 @@ impl VoiceApp {
                 let fill = if is_selected { rgba(21, 25, 36, 242) } else { C_CARD };
                 painter.rect_filled(rect, 12.0, fill);
                 painter.rect_stroke(rect, 12.0, egui::Stroke::new(1.0, if is_selected { rgba(56, 189, 248, 130) } else { C_BORDER }), egui::StrokeKind::Inside);
-                if let Some(hk) = &snap.hotkey {
+                let is_empty_pad = snap.path.is_none() && matches!(snap.status, PadStatus::Empty);
+                if !is_empty_pad { if let Some(hk) = &snap.hotkey {
                     let bw2 = ((hk.chars().count() as f32) * 7.0 + 16.0).clamp(30.0, 118.0);
                     let badge = egui::Rect::from_min_size(egui::pos2(rect.right() - 8.0 - bw2, rect.top() + 38.0), egui::vec2(bw2, 19.0));
                     painter.rect_filled(badge, 9.5, rgba(255, 255, 255, 13));
                     painter.rect_stroke(badge, 9.5, egui::Stroke::new(1.0, rgba(255, 255, 255, 24)), egui::StrokeKind::Inside);
                     painter.with_clip_rect(badge).text(badge.center(), egui::Align2::CENTER_CENTER, truncate_chars(hk, 14), egui::FontId::monospace(10.5), C_SOFT);
                 }
+                }
+                if is_empty_pad {
+                    let icon_text = if snap.icon.is_empty() { format!("{}", idx + 1) } else { snap.icon.clone() };
+                    let icon_rect = egui::Rect::from_min_size(egui::pos2(rect.left() + 12.0, rect.top() + 12.0), egui::vec2(56.0, 28.0));
+                    painter.with_clip_rect(icon_rect).text(icon_rect.left_center(), egui::Align2::LEFT_CENTER, icon_text, egui::FontId::proportional(22.0), C_TEXT);
+                    painter.text(rect.center(), egui::Align2::CENTER_CENTER, "+", egui::FontId::proportional(30.0), rgba(255, 255, 255, 36));
+                } else {
                 let icon_text = if snap.icon.is_empty() { format!("{}", idx + 1) } else { snap.icon.clone() };
                 let icon_rect = egui::Rect::from_min_size(egui::pos2(rect.left() + 12.0, rect.top() + 20.0), egui::vec2(56.0, 28.0));
                 painter.with_clip_rect(icon_rect).text(icon_rect.left_center(), egui::Align2::LEFT_CENTER, icon_text, egui::FontId::proportional(22.0), C_TEXT);
@@ -2123,6 +2167,7 @@ impl VoiceApp {
                 let meta = format!("{} · {:+.0} dB", mode_text, snap.gain_db);
                 let meta_rect = egui::Rect::from_min_size(egui::pos2(rect.left() + 24.0, rect.top() + 89.0), egui::vec2((rect.width() - 36.0).max(20.0), 14.0));
                 painter.with_clip_rect(meta_rect).text(meta_rect.left_center(), egui::Align2::LEFT_CENTER, truncate_chars(&meta, 34), egui::FontId::monospace(10.5), C_MUTED);
+                }
                 if snap.playing || snap.progress > 0.0 || matches!(snap.status, PadStatus::Loading) {
                     if snap.playing {
                         let pct_rect = egui::Rect::from_min_size(egui::pos2(rect.left() + 24.0, rect.bottom() - 38.0), egui::vec2(110.0, 13.0));
@@ -2136,6 +2181,7 @@ impl VoiceApp {
                     }
                 }
 
+                if !is_empty_pad {
                 let gear_rect = egui::Rect::from_min_size(egui::pos2(rect.right() - 32.0, rect.top() + 8.0), egui::vec2(24.0, 24.0));
                 let gear_resp = grid_ui.interact(gear_rect, grid_ui.scope_id().with(("sp_gear", idx)), egui::Sense::click());
                 let gp2 = grid_ui.painter();
@@ -2152,7 +2198,9 @@ impl VoiceApp {
                 gear_resp.clone().on_hover_text("Настройки пэда (правая кнопка по пэду)");
                 if gear_resp.clicked() {
                     select_action = Some(idx);
-                }                let hover_text = {
+                }
+                }
+                let hover_text = {
                     let path_text = snap.path.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| String::from("файл не назначен"));
                     let status_full = match &snap.status {
                         PadStatus::Empty => String::from("Пустой"),
@@ -2253,17 +2301,17 @@ impl VoiceApp {
             });
             body.add_space(6.0);
             body.horizontal(|ui| {
-                ui.spacing_mut().item_spacing = egui::vec2(8.0, 0.0);
+                ui.spacing_mut().item_spacing = egui::vec2(6.0, 0.0);
                 let (lrect, _lr) = ui.allocate_exact_size(egui::vec2(76.0, 26.0), egui::Sense::hover());
                 ui.painter().with_clip_rect(lrect).text(lrect.left_center(), egui::Align2::LEFT_CENTER, "Цвет", egui::FontId::proportional(12.0), C_SOFT);
                 let palette: [[u8; 3]; 8] = [[56, 189, 248], [167, 139, 250], [82, 217, 168], [251, 191, 36], [248, 113, 113], [244, 114, 182], [45, 212, 191], [148, 163, 184]];
                 for (i, c) in palette.iter().enumerate() {
-                    let (srect, sresp) = ui.allocate_exact_size(egui::vec2(22.0, 22.0), egui::Sense::click());
+                    let (srect, sresp) = ui.allocate_exact_size(egui::vec2(20.0, 20.0), egui::Sense::click());
                     let col = egui::Color32::from_rgb(c[0], c[1], c[2]);
                     let p = ui.painter();
-                    p.circle_filled(srect.center(), 8.0, col);
+                    p.circle_filled(srect.center(), 7.0, col);
                     if snap.color == *c {
-                        p.circle_stroke(srect.center(), 10.0, egui::Stroke::new(1.6, C_WHITE));
+                        p.circle_stroke(srect.center(), 9.0, egui::Stroke::new(1.6, C_WHITE));
                     }
                     sresp.clone().on_hover_text("Выбрать этот цвет пэда");
                     if sresp.clicked() {
@@ -2534,8 +2582,9 @@ impl eframe::App for VoiceApp {
         if ctx.input(|i| i.viewport().close_requested()) && !self.exit_requested {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             if self.config != self.saved_config {
-                if save_config(&self.config).is_ok() {
+                if self.save_tx.send(self.config.clone()).is_ok() {
                     self.saved_config = self.config.clone();
+                    self.last_send = Instant::now();
                 }
                 self.dirty = false;
                 self.last_save = Instant::now();
@@ -2574,9 +2623,12 @@ impl eframe::App for VoiceApp {
                 }
                 if self.config != self.saved_config {
                     self.dirty = true;
-                    if self.instant_save || self.last_change.elapsed() >= Duration::from_millis(400) {
-                        if save_config(&self.config).is_ok() {
+                    let debounce_due = self.last_change.elapsed() >= Duration::from_millis(400);
+                    let throttle_due = self.last_send.elapsed() >= Duration::from_millis(1000);
+                    if self.instant_save || (debounce_due && throttle_due) {
+                        if self.save_tx.send(self.config.clone()).is_ok() {
                             self.saved_config = self.config.clone();
+                            self.last_send = Instant::now();
                         }
                         self.instant_save = false;
                         self.dirty = false;

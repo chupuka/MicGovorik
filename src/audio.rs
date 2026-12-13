@@ -965,7 +965,7 @@ impl AudioEngine {
         self.main_ok = played_in && played_out;
         self.in_ok = played_in;
         self.out_ok = played_out;
-        self.mon_ok = played_mon;
+        self.mon_ok = played_mon || same_ep;
         self.ui_input_rate = in_rate;
         if failed_in {
             let in_rb = HeapRb::<f32>::new(IN_CAPACITY);

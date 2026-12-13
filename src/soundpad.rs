@@ -736,7 +736,7 @@ impl PadControl {
     fn maybe_debounced_save(&self) {
         let due = {
             let inner = self.inner.lock().unwrap();
-            inner.save_dirty && inner.last_save.elapsed().as_millis() >= 300
+            inner.save_dirty && inner.last_save.elapsed().as_millis() >= 1000
         };
         if due {
             self.flush_save();

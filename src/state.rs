@@ -215,6 +215,36 @@ pub fn save_config(config: &Config) -> std::io::Result<()> {
     Ok(())
 }
 
+pub fn spawn_config_saver() -> std::sync::mpsc::Sender<Config> {
+    let (tx, rx) = std::sync::mpsc::channel::<Config>();
+    std::thread::spawn(move || {
+        let mut latest: Option<Config> = None;
+        loop {
+            match rx.recv() {
+                Ok(cfg) => {
+                    latest = Some(cfg);
+                    loop {
+                        match rx.try_recv() {
+                            Ok(c) => latest = Some(c),
+                            Err(_) => break,
+                        }
+                    }
+                    if let Some(c) = latest.take() {
+                        let _ = save_config(&c);
+                    }
+                }
+                Err(_) => {
+                    if let Some(c) = latest.take() {
+                        let _ = save_config(&c);
+                    }
+                    break;
+                }
+            }
+        }
+    });
+    tx
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct DspParams {
     pub bypass: bool,

@@ -15,8 +15,7 @@ fn main() {
             .with_min_inner_size([1100.0, 720.0])
             .with_title("MICGOVORIK")
             .with_icon(egui::IconData { rgba: icon_rgba.into(), width: icon_w, height: icon_h })
-            .with_decorations(false)
-            .with_transparent(true),
+            .with_decorations(false),
         renderer: eframe::Renderer::Glow,
         ..Default::default()
     };
