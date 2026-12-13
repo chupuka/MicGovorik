@@ -11,8 +11,8 @@ fn main() {
     let (icon_rgba, icon_w, icon_h) = tray::app_icon_rgba();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1280.0, 820.0])
-            .with_min_inner_size([1100.0, 760.0])
+            .with_inner_size([1280.0, 800.0])
+            .with_min_inner_size([1100.0, 720.0])
             .with_title("MICGOVORIK")
             .with_icon(egui::IconData { rgba: icon_rgba.into(), width: icon_w, height: icon_h })
             .with_decorations(false)
