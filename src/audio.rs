@@ -13,12 +13,12 @@ use std::sync::Arc;
 use std::time::Instant;
 
 const BLOCK: usize = 480;
-const IN_CAPACITY: usize = 16384;
-const OUT_CAPACITY: usize = 16384;
-const MON_CAPACITY: usize = 4800;
+const IN_CAPACITY: usize = RING_CAPACITY * 2;
+
+const MON_CAPACITY: usize = RING_CAPACITY;
 const UI_CAPACITY: usize = 8192;
-const TARGET_FILL: f64 = 0.56;
-const IN_TARGET_FILL: f64 = 1920.0 / 16384.0;
+pub const RING_CAPACITY: usize = 8192;
+pub const TARGET_FILL: usize = 1920;
 const DAW_BLOCK: usize = 480;
 const STAGE_CAPACITY: usize = 16384;
 const CALLBACK_CHUNK: usize = 4096;
@@ -182,12 +182,28 @@ fn low_latency_sinc() -> SincInterpolationParameters {
     SincInterpolationParameters::new(64, WindowFunction::BlackmanHarris2)
 }
 
-fn drift_step(rel: &mut f64, integral: &mut f64, fill: f64, target: f64) {
-    let err = (fill - target).clamp(-1.0, 1.0);
-    *integral = (*integral + err * 0.0004).clamp(-0.004, 0.004);
-    let desired = (1.0 - (err * 0.001 + *integral)).clamp(0.995, 1.005);
-    let delta = (desired - *rel).clamp(-0.00005, 0.00005);
-    *rel += delta;
+#[derive(Default)]
+pub struct FillController {
+    filtered_error: f64,
+}
+
+impl FillController {
+    pub fn reset(&mut self) {
+        self.filtered_error = 0.0;
+    }
+
+    pub fn update(&mut self, occupied: usize) -> f64 {
+        let error = occupied as f64 - TARGET_FILL as f64;
+        self.filtered_error += 0.009950166250831893 * (error - self.filtered_error);
+        let z = self.filtered_error;
+        let deadband_error = z.signum() * (z.abs() - 64.0).max(0.0);
+        let correction = (-4.0e-6 * deadband_error).clamp(-0.001, 0.001);
+        1.0 + correction
+    }
+
+    pub fn update_ratio(&mut self, occupied: usize, nominal_ratio: f64) -> f64 {
+        nominal_ratio * self.update(occupied)
+    }
 }
 
 #[cfg(windows)]
@@ -315,15 +331,15 @@ struct InputResampler {
     staging: MonoRing,
     pull: Vec<f32>,
     out_pull: Vec<f32>,
-    rel: f64,
-    integral: f64,
+    fill: FillController,
+    nominal_ratio: f64,
 }
 
 impl InputResampler {
     fn new(in_rate: u32) -> Option<Self> {
         let ratio = f64::from(SAMPLE_RATE) / f64::from(in_rate.max(1));
         let params = low_latency_sinc();
-        let resampler = Async::<f32>::new_sinc(ratio, 1.01, &params, BLOCK, 1, FixedAsync::Output).ok()?;
+        let resampler = Async::<f32>::new_sinc(ratio, 1.002, &params, BLOCK, 1, FixedAsync::Output).ok()?;
         let in_len = resampler.input_frames_max().max(512);
         let out_len = resampler.output_frames_max().max(BLOCK);
         Some(Self {
@@ -333,17 +349,26 @@ impl InputResampler {
             staging: MonoRing::new(STAGE_CAPACITY),
             pull: vec![0.0; in_len],
             out_pull: vec![0.0; out_len],
-            rel: 1.0,
-            integral: 0.0,
+            fill: FillController::default(),
+            nominal_ratio: ratio,
         })
     }
 
     fn process(&mut self, src: &[f32], prod: &mut HeapProd<f32>, err: &Arc<AtomicBool>) {
         self.staging.push(src);
-        let occupied = prod.occupied_len() + self.staging.len();
-        drift_step(&mut self.rel, &mut self.integral, occupied as f64 / IN_CAPACITY as f64, IN_TARGET_FILL);
-        let _ = self.resampler.set_resample_ratio_relative(self.rel, false);
         loop {
+            let need_first = self.resampler.input_frames_next().min(self.pull.len());
+            if need_first == 0 || self.staging.len() < need_first {
+                break;
+            }
+            let occupied = prod.occupied_len();
+            let ratio = self.fill.update_ratio(occupied, self.nominal_ratio);
+            if self.resampler.set_resample_ratio(ratio, true).is_err() {
+                self.resampler.reset();
+                self.fill.reset();
+                err.store(true, Ordering::Relaxed);
+                break;
+            }
             let need = self.resampler.input_frames_next().min(self.pull.len());
             if need == 0 || self.staging.len() < need {
                 break;
@@ -363,6 +388,8 @@ impl InputResampler {
                     }
                 }
                 Err(_) => {
+                    self.resampler.reset();
+                    self.fill.reset();
                     err.store(true, Ordering::Relaxed);
                     break;
                 }
@@ -379,15 +406,15 @@ struct OutputResampler {
     leftover: MonoRing,
     pull: Vec<f32>,
     out_pull: Vec<f32>,
-    rel: f64,
-    integral: f64,
+    fill: FillController,
+    nominal_ratio: f64,
 }
 
 impl OutputResampler {
     fn new(out_rate: u32) -> Option<Self> {
         let ratio = f64::from(out_rate.max(1)) / f64::from(SAMPLE_RATE);
         let params = low_latency_sinc();
-        let resampler = Async::<f32>::new_sinc(ratio, 1.01, &params, BLOCK, 1, FixedAsync::Output).ok()?;
+        let resampler = Async::<f32>::new_sinc(ratio, 1.002, &params, BLOCK, 1, FixedAsync::Output).ok()?;
         let in_len = resampler.input_frames_max().max(512);
         let out_len = resampler.output_frames_max().max(BLOCK);
         Some(Self {
@@ -398,8 +425,8 @@ impl OutputResampler {
             leftover: MonoRing::new(STAGE_CAPACITY),
             pull: vec![0.0; in_len],
             out_pull: vec![0.0; out_len],
-            rel: 1.0,
-            integral: 0.0,
+            fill: FillController::default(),
+            nominal_ratio: ratio,
         })
     }
 
@@ -416,13 +443,21 @@ impl OutputResampler {
     }
 
     fn produce_one(&mut self, drift_on: &Arc<AtomicBool>, occupied: usize, err: &Arc<AtomicBool>) -> bool {
+        let need_first = self.resampler.input_frames_next().min(self.pull.len());
+        if need_first == 0 || self.staging.len() < need_first {
+            return false;
+        }
         if drift_on.load(Ordering::Relaxed) {
-            drift_step(&mut self.rel, &mut self.integral, occupied as f64 / OUT_CAPACITY as f64, TARGET_FILL);
-            let _ = self.resampler.set_resample_ratio_relative(self.rel, false);
-        } else if self.rel != 1.0 {
-            let _ = self.resampler.set_resample_ratio_relative(1.0, false);
-            self.rel = 1.0;
-            self.integral = 0.0;
+            let ratio = self.fill.update_ratio(occupied, self.nominal_ratio);
+            if self.resampler.set_resample_ratio(ratio, true).is_err() {
+                self.resampler.reset();
+                self.fill.reset();
+                err.store(true, Ordering::Relaxed);
+                return false;
+            }
+        } else {
+            let _ = self.resampler.set_resample_ratio(self.nominal_ratio, true);
+            self.fill.reset();
         }
         let need = self.resampler.input_frames_next().min(self.pull.len());
         if need == 0 || self.staging.len() < need {
@@ -441,6 +476,8 @@ impl OutputResampler {
                 true
             }
             Err(_) => {
+                self.resampler.reset();
+                self.fill.reset();
                 err.store(true, Ordering::Relaxed);
                 false
             }
@@ -468,7 +505,7 @@ impl OutputResampler {
                 filled += self.leftover.pop(&mut dst[filled..]);
                 continue;
             }
-            let occupied = cons.occupied_len() + self.staging.len();
+            let occupied = cons.occupied_len();
             let need = self.resampler.input_frames_next().min(self.pull.len());
             let mut attempts = 0usize;
             while self.staging.len() < need && attempts < 16 {
@@ -624,7 +661,7 @@ impl DawCore {
             pad_renderer,
             pad_rt,
             out_resampler,
-            drift_on: Arc::new(AtomicBool::new(false)),
+            drift_on: Arc::new(AtomicBool::new(true)),
             last_sample: 0.0,
             load_ema: 0.0,
             voice_in: [0.0; DAW_BLOCK],
@@ -1121,23 +1158,44 @@ mod tests {
     }
 
     #[test]
-    fn drift_step_sign_and_bounds() {
-        let mut rel = 1.0f64;
-        let mut integral = 0.0f64;
-        drift_step(&mut rel, &mut integral, 0.9, 0.5);
-        assert!(rel < 1.0);
-        let mut rel2 = 1.0f64;
-        let mut integral2 = 0.0f64;
-        drift_step(&mut rel2, &mut integral2, 0.1, 0.5);
-        assert!(rel2 > 1.0);
-        let mut rel3 = 1.0f64;
-        let mut integral3 = 0.0f64;
-        for _ in 0..100000 {
-            drift_step(&mut rel3, &mut integral3, 1.0, 0.5);
+    fn fill_controller_rejects_two_hz_jitter() {
+        let mut controller = FillController::default();
+        let mut ratio = 1.0f64;
+        for k in 0..2000 {
+            let time = k as f64 * 0.010;
+            let jitter = 480.0 * (std::f64::consts::TAU * 2.0 * time).sin();
+            let occupied = (TARGET_FILL as f64 + jitter).round() as usize;
+            ratio = controller.update(occupied);
+            if k > 700 {
+                assert_eq!(ratio, 1.0);
+            }
         }
-        assert!(rel3 >= 0.995 && rel3 <= 1.005);
+        assert_eq!(ratio, 1.0);
+    }
+
+    #[test]
+    fn excessive_fill_reduces_ratio() {
+        let mut controller = FillController::default();
+        let mut ratio = 1.0;
+        for _ in 0..1000 {
+            ratio = controller.update(TARGET_FILL + 300);
+        }
+        assert!(ratio < 1.0);
+        assert!(ratio >= 0.999);
+    }
+
+    #[test]
+    fn insufficient_fill_increases_ratio() {
+        let mut controller = FillController::default();
+        let mut ratio = 1.0;
+        for _ in 0..1000 {
+            ratio = controller.update(TARGET_FILL - 300);
+        }
+        assert!(ratio > 1.0);
+        assert!(ratio <= 1.001);
     }
 }
+
 #[cfg(test)]
 mod mix_bus_tests {
     use super::mix_output_buses;

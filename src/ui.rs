@@ -1,7 +1,7 @@
 use crate::audio::{enumerate_devices, pick_vbcable_input, AudioEngine};
 use crate::soundpad::{HotkeyTarget, PadControl, PadStatus, PlayMode, PAD_COUNT};
 use crate::state::{
-    config_path, factory_presets, linear_to_db, load_config, load_user_presets, save_config,
+    cascade_db, config_path, eq_coefficients, factory_presets, linear_to_db, load_config, load_user_presets, save_config,
     save_user_presets, spawn_config_saver, Config, Meters, SharedParams, UserPreset,
 };
 use crate::tray::{TrayAction, TrayController};
@@ -116,6 +116,8 @@ pub struct VoiceApp {
     myinst_query: String,
     myinst_results: Vec<(String, String)>,
     myinst_loading: bool,
+    myinst_preview_url: Option<String>,
+    myinst_preview_until: Option<Instant>,
     myinst_status: String,
     myinst_rx: Option<std::sync::mpsc::Receiver<MyinstMsg>>,
     saved_config: Config,
@@ -542,36 +544,25 @@ fn begin_card(ui: &mut egui::Ui, rect: egui::Rect, title: &str, _accent: egui::C
     (body, changed)
 }
 
-fn eq_gain_at(freq: f32, cfg: &Config) -> f32 {
-    let ln = freq.max(20.0).ln();
-    let mut g = 0.0f32;
-    if cfg.low_shelf_enabled {
-        let t = ((180.0f32.ln() - ln) / 0.7).clamp(-30.0, 30.0);
-        let s = 1.0 / (1.0 + (-t).exp());
-        g += cfg.low_shelf_gain_db * s;
-    }
-    if cfg.mid_enabled {
-        let sigma = (0.9 / cfg.mid_q.max(0.3)).clamp(0.25, 1.4);
-        let d = ln - cfg.mid_freq.max(50.0).ln();
-        g += cfg.mid_gain_db * (-(d * d) / (2.0 * sigma * sigma)).exp();
-    }
-    if cfg.high_shelf_enabled {
-        let t = ((ln - 4500.0f32.ln()) / 0.7).clamp(-30.0, 30.0);
-        let s = 1.0 / (1.0 + (-t).exp());
-        g += cfg.high_shelf_gain_db * s;
-    }
-    g
-}
-
-fn eq_x(rect: egui::Rect, freq: f32) -> f32 {
-    let lo = 40.0f32.ln();
-    let hi = 16000.0f32.ln();
-    let t = ((freq.max(20.0).ln() - lo) / (hi - lo)).clamp(0.0, 1.0);
+fn eq_x(rect: egui::Rect, freq: f64) -> f32 {
+    let f = freq.clamp(20.0, 20_000.0);
+    let t = ((f / 20.0).ln() / 1000.0_f64.ln()) as f32;
     rect.left() + t * rect.width()
 }
 
-fn eq_y(rect: egui::Rect, gain: f32) -> f32 {
-    rect.center().y - (gain / 15.0) * (rect.height() * 0.5 - 12.0)
+fn eq_y(rect: egui::Rect, gain: f64) -> f32 {
+    let t = ((18.0 - gain) / 36.0).clamp(0.0, 1.0) as f32;
+    rect.top() + t * rect.height()
+}
+
+fn eq_freq_at_x(rect: egui::Rect, x: f32) -> f64 {
+    let t = ((x - rect.left()) / rect.width()).clamp(0.0, 1.0) as f64;
+    20.0 * 1000.0_f64.powf(t)
+}
+
+fn eq_gain_at_y(rect: egui::Rect, y: f32) -> f64 {
+    let t = ((y - rect.top()) / rect.height()).clamp(0.0, 1.0) as f64;
+    18.0 * (1.0 - 2.0 * t)
 }
 
 fn eq_curve(ui: &mut egui::Ui, rect: egui::Rect, cfg: &mut Config) -> bool {
@@ -579,74 +570,98 @@ fn eq_curve(ui: &mut egui::Ui, rect: egui::Rect, cfg: &mut Config) -> bool {
     let painter = ui.painter();
     painter.rect_stroke(rect, 12.0, egui::Stroke::new(1.0, rgba(255, 255, 255, 14)), egui::StrokeKind::Inside);
     let zero_y = eq_y(rect, 0.0);
-    for gf in [100.0f32, 200.0, 500.0, 1000.0, 2000.0, 4000.0, 8000.0] {
+    for gf in [100.0f64, 1000.0, 10000.0] {
         let x = eq_x(rect, gf);
         painter.line_segment([egui::pos2(x, rect.top() + 6.0), egui::pos2(x, rect.bottom() - 14.0)], egui::Stroke::new(1.0, rgba(255, 255, 255, 16)));
-        let label = if gf >= 1000.0 { format!("{}", (gf / 1000.0) as i32) } else { format!("{gf:.0}") };
-        let suffix = if gf >= 1000.0 { "k" } else { "" };
-        painter.text(egui::pos2(x, rect.bottom() - 3.0), egui::Align2::CENTER_BOTTOM, format!("{label}{suffix}"), egui::FontId::proportional(9.0), C_MUTED);
+        let label = match gf {
+            100.0 => "100",
+            1000.0 => "1k",
+            _ => "10k",
+        };
+        painter.text(egui::pos2(x, rect.bottom() - 3.0), egui::Align2::CENTER_BOTTOM, label, egui::FontId::proportional(9.0), C_MUTED);
     }
-    for gg in [-12.0f32, -6.0, 0.0, 6.0, 12.0] {
+    for (gg, txt) in [(12.0f64, "+12"), (0.0, "0"), (-12.0, "-12")] {
         let y = eq_y(rect, gg);
-        let alpha = if gg == 0.0 { 46 } else { 18 };
-        painter.line_segment([egui::pos2(rect.left() + 4.0, y), egui::pos2(rect.right() - 4.0, y)], egui::Stroke::new(1.0, rgba(255, 255, 255, alpha)));
+        let alpha = if gg == 0.0 { 46 } else { 22 };
+        painter.line_segment([egui::pos2(rect.left() + 28.0, y), egui::pos2(rect.right() - 6.0, y)], egui::Stroke::new(1.0, rgba(255, 255, 255, alpha)));
+        painter.text(egui::pos2(rect.left() + 2.0, y), egui::Align2::LEFT_CENTER, txt, egui::FontId::monospace(9.0), C_MUTED);
     }
-    let steps = 72usize;
+    let bands = cfg.eq_bands();
+    let coefficients = eq_coefficients(&bands);
+    let pixels_per_point = ui.ctx().pixels_per_point();
+    let steps = ((rect.width() * pixels_per_point * 4.0).ceil() as usize).max(512);
     let mut pts: Vec<egui::Pos2> = Vec::with_capacity(steps + 1);
     for i in 0..=steps {
-        let t = i as f32 / steps as f32;
-        let freq = (40.0f32.ln() + t * (16000.0f32.ln() - 40.0f32.ln())).exp();
-        pts.push(egui::pos2(rect.left() + t * rect.width(), eq_y(rect, eq_gain_at(freq, cfg))));
+        let t = i as f64 / steps as f64;
+        let freq = 20.0 * 1000.0_f64.powf(t);
+        let gain = cascade_db(&coefficients, freq);
+        pts.push(egui::pos2(rect.left() + rect.width() * t as f32, eq_y(rect, gain)));
     }
     let mut x = rect.left();
     while x < rect.right() - 2.0 {
-        let t = ((x - rect.left()) / rect.width()).clamp(0.0, 1.0);
-        let idx = (t * steps as f32) as usize;
+        let tt = ((x - rect.left()) / rect.width()).clamp(0.0, 1.0);
+        let idx = (tt * steps as f32) as usize;
         let y = pts[idx.min(steps)].y;
         let top = y.min(zero_y);
         let h = (y - zero_y).abs().max(1.0);
         painter.rect_filled(egui::Rect::from_min_size(egui::pos2(x, top), egui::vec2(2.5, h)), 1.0, rgba(255, 255, 255, 42));
         x += 2.5;
     }
-    for w in 0..pts.len().saturating_sub(1) {
-        painter.line_segment([pts[w], pts[w + 1]], egui::Stroke::new(2.0, rgba(255, 255, 255, 235)));
-    }
-    let anchors: [(f32, f32, bool, &str); 3] = [
-        (120.0, cfg.low_shelf_gain_db, cfg.low_shelf_enabled, "low"),
-        (cfg.mid_freq, cfg.mid_gain_db, cfg.mid_enabled, "mid"),
-        (6000.0, cfg.high_shelf_gain_db, cfg.high_shelf_enabled, "high"),
+    painter.add(egui::Shape::line(pts.clone(), egui::Stroke::new(5.0, rgba(94, 158, 255, 55))));
+    painter.add(egui::Shape::line(pts, egui::Stroke::new(2.0, rgba(255, 255, 255, 235))));
+    let mut bands = cfg.eq_bands();
+    let anchors: [(f64, f64, f64, bool, &str, u8); 5] = [
+        (bands[0].frequency, bands[0].gain_db, bands[0].width, bands[0].enabled, "Low", 0),
+        (bands[1].frequency, bands[1].gain_db, bands[1].width, bands[1].enabled, "Low-Mid", 1),
+        (bands[2].frequency, bands[2].gain_db, bands[2].width, bands[2].enabled, "Mid", 2),
+        (bands[3].frequency, bands[3].gain_db, bands[3].width, bands[3].enabled, "Presence", 3),
+        (bands[4].frequency, bands[4].gain_db, bands[4].width, bands[4].enabled, "Air", 4),
     ];
-    for (freq, gain, on, kind) in anchors {
+    for (freq, gain, width_val, on, kind_label, band) in anchors {
         let center = egui::pos2(eq_x(rect, freq), eq_y(rect, gain));
-        let hit = egui::Rect::from_center_size(center, egui::vec2(28.0, 28.0));
-        let resp = ui.interact(hit, ui.scope_id().with(("eq_anchor", kind)), egui::Sense::click_and_drag());
+        let hit = egui::Rect::from_center_size(center, egui::vec2(34.0, 34.0));
+        let resp = ui.interact(hit, ui.scope_id().with(("eq_anchor", band)), egui::Sense::click_and_drag());
         let p = ui.painter();
-        p.circle_filled(center, 6.5, if on { C_WHITE } else { rgba(148, 160, 184, 200) });
-        p.circle_filled(center, 2.6, rgba(9, 11, 18, 230));
-        if resp.dragged() {
+        if resp.hovered() || resp.dragged() {
+            p.circle_stroke(center, 11.0, egui::Stroke::new(1.5, rgba(255, 255, 255, 160)));
+        }
+        p.circle_filled(center, 8.0, if on { C_WHITE } else { rgba(148, 160, 184, 200) });
+        p.circle_filled(center, 3.2, rgba(9, 11, 18, 230));
+        if resp.double_clicked() {
+            bands[band as usize].gain_db = 0.0;
+            changed = true;
+        } else if resp.dragged() {
             if let Some(pos) = resp.interact_pointer_pos() {
-                let g_new = ((zero_y - pos.y) / (rect.height() * 0.5 - 12.0) * 15.0).clamp(-15.0, 15.0);
-                match kind {
-                    "low" => {
-                        cfg.low_shelf_gain_db = g_new;
-                    }
-                    "high" => {
-                        cfg.high_shelf_gain_db = g_new;
-                    }
-                    _ => {
-                        cfg.mid_gain_db = g_new;
-                        let frac = ((pos.x - rect.left()) / rect.width()).clamp(0.0, 1.0);
-                        cfg.mid_freq = (2500.0f32.ln() * frac + 400.0f32.ln() * (1.0 - frac)).exp().clamp(400.0, 2500.0);
-                    }
-                }
+                let f_new = eq_freq_at_x(rect, pos.x);
+                let g_new = eq_gain_at_y(rect, pos.y).clamp(-18.0, 18.0);
+                let b = &mut bands[band as usize];
+                b.enabled = true;
+                b.frequency = f_new;
+                b.gain_db = g_new;
                 changed = true;
             }
         }
-        if resp.hovered() { resp.on_hover_text(match kind {
-            "low" => format!("Low: {:+.1} dB \u{00B7} \u{043F}\u{0435}\u{0440}\u{0435}\u{0442}\u{0430}\u{0449}\u{0438}\u{0442}\u{0435}", cfg.low_shelf_gain_db),
-            "high" => format!("High: {:+.1} dB \u{00B7} \u{043F}\u{0435}\u{0440}\u{0435}\u{0442}\u{0430}\u{0449}\u{0438}\u{0442}\u{0435}", cfg.high_shelf_gain_db),
-            _ => format!("Mid: {:.0} Hz {:+.1} dB \u{00B7} \u{043F}\u{0435}\u{0440}\u{0435}\u{0442}\u{0430}\u{0449}\u{0438}\u{0442}\u{0435}", cfg.mid_freq, cfg.mid_gain_db),
-        }); }
+        if resp.hovered() {
+            if ui.ctx().input(|i| i.modifiers.ctrl) {
+                let scroll_y = ui.ctx().input(|i| i.smooth_scroll_delta.y);
+                if scroll_y.abs() > 0.001 {
+                    let dir = if scroll_y < 0.0 { 1.0f32 } else { -1.0f32 };
+                    let step = 1.08f32.powf(dir) as f64;
+                    let b = &mut bands[band as usize];
+                    b.width = match b.kind {
+                        crate::state::EqKind::Peak => (b.width * step).clamp(0.15, 12.0),
+                        _ => (b.width * step).clamp(0.1, 1.0),
+                    };
+                    changed = true;
+                    ui.ctx().input_mut(|i| i.smooth_scroll_delta = egui::Vec2::ZERO);
+                }
+            }
+            let param = if band == 0 || band == 4 { "S" } else { "Q" };
+            resp.clone().on_hover_text(format!("{kind_label}: {freq:.0} Hz {gain:+.1} dB {param} {width_val:.2}"));
+        }
+    }
+    if changed {
+        cfg.apply_eq_bands(&bands);
     }
     changed
 }
@@ -750,30 +765,6 @@ fn install_visuals(ctx: &egui::Context) {
     ctx.set_style_of(egui::Theme::Dark, style);
 }
 
-fn icon_btn(ui: &mut egui::Ui, kind: u8, tip: &str, active: bool, size: egui::Vec2, dot: bool) -> (bool, egui::Rect) {
-    let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
-    let painter = ui.painter();
-    let fill = if active {
-        rgba(94, 158, 255, 46)
-    } else if resp.hovered() {
-        rgba(255, 255, 255, 24)
-    } else {
-        rgba(255, 255, 255, 13)
-    };
-    painter.rect_filled(rect, 10.0, fill);
-    painter.rect_stroke(rect, 10.0, egui::Stroke::new(1.0, if active { egui::Color32::from_rgb(94, 158, 255) } else { rgba(255, 255, 255, 30) }), egui::StrokeKind::Inside);
-    let col = if active { egui::Color32::from_rgb(168, 203, 255) } else { C_SOFT };
-    line_icon(&painter, rect.center(), kind, col);
-    if dot {
-        let dp = egui::pos2(rect.right() - 6.0, rect.top() + 6.0);
-        painter.circle_filled(dp, 5.0, rgba(251, 191, 36, 60));
-        painter.circle_filled(dp, 3.0, C_AMBER);
-    }
-    let clicked = resp.clicked();
-    resp.on_hover_text(tip.to_owned());
-    (clicked, rect)
-}
-
 fn mixer_strip(ui: &mut egui::Ui, rect: egui::Rect, id: &str, label: &str, value: &mut f32, min: f32, max: f32, def: f32, left_kind: u8, left_on: bool) -> (bool, bool) {
     let mut changed = false;
     let mut left_clicked = false;
@@ -856,17 +847,40 @@ fn mixer_strip(ui: &mut egui::Ui, rect: egui::Rect, id: &str, label: &str, value
     (changed, left_clicked)
 }
 
-fn device_combo(ui: &mut egui::Ui, salt: &str, current: &mut Option<String>, devices: &[String], fallback: &str, label: &str, prefix: &str, width: f32) -> bool {
+fn clipped_cell<R>(
+    ui: &mut egui::Ui,
+    rect: egui::Rect,
+    id: impl std::hash::Hash + std::fmt::Debug,
+    contents: impl FnOnce(&mut egui::Ui) -> R,
+) -> R {
+    let clip = ui.clip_rect().intersect(rect);
+    let mut child = ui.new_child(
+        egui::UiBuilder::new()
+            .id_salt(id)
+            .max_rect(rect)
+            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+    );
+    child.set_clip_rect(clip);
+    child.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+    contents(&mut child)
+}
+
+fn device_combo(ui: &mut egui::Ui, salt: &str, current: &mut Option<String>, devices: &[String], fallback: &str, prefix: &str, width: f32) -> bool {
     let mut changed = false;
     let full = current.clone().unwrap_or_else(|| String::from(fallback));
-    let name_chars = (((width - label.chars().count() as f32 * 6.0 - 22.0) / 6.0) as usize).clamp(3, 12);
-    let resp = egui::ComboBox::from_id_salt(salt).selected_text(format!("{label}{}", truncate_chars(&full, name_chars))).width(width).show_ui(ui, |ui| {
+    let full = full.replace(['\r', '\n'], " ");
+    let combo_w = width.min(300.0).max(1.0);
+    ui.spacing_mut().combo_width = combo_w;
+    let name_chars = (((combo_w - 22.0) / 6.0) as usize).clamp(3, 48);
+    let shown = truncate_chars(&full, name_chars);
+    let resp = egui::ComboBox::from_id_salt(salt).selected_text(shown).width(combo_w).show_ui(ui, |ui| {
         if ui.selectable_value(current, None, "По умолчанию").changed() { changed = true; }
         for name in devices {
-            if ui.selectable_value(current, Some(name.clone()), name.as_str()).changed() { changed = true; }
+            let clean = name.replace(['\r', '\n'], " ");
+            if ui.selectable_value(current, Some(name.clone()), truncate_chars(&clean, 42)).changed() { changed = true; }
         }
     }).response;
-    if resp.hovered() { resp.clone().on_hover_text(format!("{prefix}{full}")); }
+    resp.on_hover_text(format!("{prefix}{full}"));
     changed
 }
 
@@ -1209,6 +1223,8 @@ impl VoiceApp {
             myinst_query: String::new(),
             myinst_results: Vec::new(),
             myinst_loading: false,
+            myinst_preview_url: None,
+            myinst_preview_until: None,
             myinst_status: String::new(),
             myinst_rx: None,
             saved_config,
@@ -1243,6 +1259,28 @@ impl VoiceApp {
         }
     }
 
+    fn eq_macro(&mut self, which: u8) {
+        let gains = match which {
+            0 => [0.0, 0.0, 0.0, 0.0, 0.0],
+            1 => [3.0, -4.0, 2.0, 4.0, -3.0],
+            2 => [-3.0, -6.0, 0.0, 2.0, 0.0],
+            _ => [-1.0, -3.0, 2.0, 5.0, 3.0],
+        };
+        self.config.low_shelf_gain_db = gains[0];
+        self.config.lowmid_gain_db = gains[1];
+        self.config.mid_gain_db = gains[2];
+        self.config.presence_gain_db = gains[3];
+        self.config.high_shelf_gain_db = gains[4];
+        if which != 0 {
+            self.config.low_shelf_enabled = true;
+            self.config.lowmid_enabled = true;
+            self.config.mid_enabled = true;
+            self.config.presence_enabled = true;
+            self.config.high_shelf_enabled = true;
+        }
+        self.dirty = true;
+    }
+
     fn restart_engine(&mut self) {
         match self.engine.start(self.config.input_device.as_deref(), self.config.output_device.as_deref(), self.config.monitor_device.as_deref()) {
             Ok(s) => {
@@ -1260,10 +1298,10 @@ impl VoiceApp {
         !cfg.monitor_enabled && c.bypass == cfg.bypass && (c.input_gain_db - cfg.input_gain_db.clamp(-12.0, 36.0)).abs() <= 0.05 && c.noise_enabled == cfg.noise_enabled &&
             (c.noise_mix - cfg.noise_mix.clamp(0.0, 1.0)).abs() <= 0.01 && c.hp_enabled == cfg.hp_enabled && (c.hp_freq - cfg.hp_freq.clamp(40.0, 160.0)).abs() <= 0.05 &&
             c.agc_enabled == cfg.agc_enabled && (c.agc_target_db - cfg.agc_target_db.clamp(-24.0, -6.0)).abs() <= 0.05 && c.low_shelf_enabled == cfg.low_shelf_enabled &&
-            (c.low_shelf_gain_db - cfg.low_shelf_gain_db.clamp(-15.0, 15.0)).abs() <= 0.05 && c.mid_enabled == cfg.mid_enabled &&
-            (c.mid_freq - cfg.mid_freq.clamp(400.0, 2500.0)).abs() <= 0.05 && (c.mid_gain_db - cfg.mid_gain_db.clamp(-15.0, 15.0)).abs() <= 0.05 &&
-            (c.mid_q - cfg.mid_q.clamp(0.5, 4.0)).abs() <= 0.05 && c.high_shelf_enabled == cfg.high_shelf_enabled &&
-            (c.high_shelf_gain_db - cfg.high_shelf_gain_db.clamp(-15.0, 15.0)).abs() <= 0.05 && c.gate_enabled == cfg.gate_enabled &&
+            (c.low_shelf_gain_db - cfg.low_shelf_gain_db.clamp(-18.0, 18.0)).abs() <= 0.05 && c.mid_enabled == cfg.mid_enabled &&
+            (c.mid_freq - cfg.mid_freq.clamp(20.0, 20_000.0)).abs() <= 0.05 && (c.mid_gain_db - cfg.mid_gain_db.clamp(-18.0, 18.0)).abs() <= 0.05 &&
+            (c.mid_q - cfg.mid_q.clamp(0.15, 12.0)).abs() <= 0.05 && c.high_shelf_enabled == cfg.high_shelf_enabled &&
+            (c.high_shelf_gain_db - cfg.high_shelf_gain_db.clamp(-18.0, 18.0)).abs() <= 0.05 && c.gate_enabled == cfg.gate_enabled &&
             (c.gate_threshold_db - cfg.gate_threshold_db.clamp(-70.0, -10.0)).abs() <= 0.05 && (c.gate_attack_ms - cfg.gate_attack_ms.clamp(0.1, 100.0)).abs() <= 0.05 &&
             (c.gate_release_ms - cfg.gate_release_ms.clamp(10.0, 1000.0)).abs() <= 0.05 && c.comp_enabled == cfg.comp_enabled &&
             (c.comp_threshold_db - cfg.comp_threshold_db.clamp(-36.0, 0.0)).abs() <= 0.05 && (c.comp_ratio - cfg.comp_ratio.clamp(1.0, 20.0)).abs() <= 0.05 &&
@@ -1275,7 +1313,7 @@ impl VoiceApp {
             (c.radio_mix - cfg.radio_mix.clamp(0.0, 1.0)).abs() <= 0.01 && c.radio_noise == cfg.radio_noise && c.radio_roger == cfg.radio_roger && c.reverb_enabled == cfg.reverb_enabled &&
             (c.reverb_room_size - cfg.reverb_room_size.clamp(0.0, 1.0)).abs() <= 0.01 && (c.reverb_damping - cfg.reverb_damping.clamp(0.0, 1.0)).abs() <= 0.01 &&
             (c.reverb_mix - cfg.reverb_mix.clamp(0.0, 1.0)).abs() <= 0.01 && (c.output_gain_db - cfg.output_gain_db.clamp(-30.0, 12.0)).abs() <= 0.05 &&
-            (c.monitor_gain_db - cfg.monitor_gain_db.clamp(-30.0, 12.0)).abs() <= 0.05 && c.voice_muted == cfg.voice_muted
+            (c.monitor_gain_db - cfg.monitor_gain_db.clamp(-30.0, 12.0)).abs() <= 0.05 && c.voice_muted == cfg.voice_muted && c.lowmid_enabled == cfg.lowmid_enabled && c.presence_enabled == cfg.presence_enabled && (c.lowmid_freq - cfg.lowmid_freq.clamp(20.0, 20_000.0)).abs() <= 0.05 && (c.lowmid_gain_db - cfg.lowmid_gain_db.clamp(-18.0, 18.0)).abs() <= 0.05 && (c.lowmid_q - cfg.lowmid_q.clamp(0.15, 12.0)).abs() <= 0.05 && (c.presence_freq - cfg.presence_freq.clamp(20.0, 20_000.0)).abs() <= 0.05 && (c.presence_gain_db - cfg.presence_gain_db.clamp(-18.0, 18.0)).abs() <= 0.05 && (c.presence_q - cfg.presence_q.clamp(0.15, 12.0)).abs() <= 0.05 && (c.low_shelf_freq - cfg.low_shelf_freq.clamp(20.0, 20_000.0)).abs() <= 0.05 && (c.low_shelf_s - cfg.low_shelf_s.clamp(0.1, 1.0)).abs() <= 0.05 && (c.high_shelf_freq - cfg.high_shelf_freq.clamp(20.0, 20_000.0)).abs() <= 0.05 && (c.high_shelf_s - cfg.high_shelf_s.clamp(0.1, 1.0)).abs() <= 0.05
     }
 
     fn active_preset_name(&self) -> Option<String> {
@@ -1590,14 +1628,37 @@ impl VoiceApp {
         let painter = ui.painter();
         painter.rect_filled(rect, 0.0, egui::Color32::from_rgba_unmultiplied(18, 20, 26, 120));
         painter.line_segment([egui::pos2(rect.left() + 10.0, rect.bottom() - 0.5), egui::pos2(rect.right() - 10.0, rect.bottom() - 0.5)], egui::Stroke::new(1.0, rgba(255, 255, 255, 12)));
+        let inner = rect.shrink2(egui::vec2(10.0, 4.0));
+        let width = inner.width();
+        let scale = (width / 460.0).min(1.0);
+        let gap = 4.0 * scale;
+        let button_widths = [34.0 * scale, 44.0 * scale, 46.0 * scale, 76.0 * scale];
+        let buttons_total: f32 = button_widths.iter().sum();
+        let selector_width = ((width - buttons_total - 5.0 * gap) * 0.5).max(0.0);
         let mut dev_changed = false;
         let mut mon_clicked = false;
         let mut rack_clicked = false;
-        {
-            let inner = rect.shrink2(egui::vec2(10.0, 4.0));
-            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(inner).layout(egui::Layout::left_to_right(egui::Align::Center)));
+        let mut tray_clicked = false;
+        let mut close_clicked = false;
+        let mon_now = self.config.monitor_enabled;
+        let rack_now = self.rack_open;
+        let needs_restart = self.needs_restart;
+        let mut x = inner.left();
+        let top_y = inner.top();
+        let row_h = inner.height();
+        let input_rect = egui::Rect::from_min_size(egui::pos2(x, top_y), egui::vec2(selector_width, row_h));
+        x += selector_width + gap;
+        let output_rect = egui::Rect::from_min_size(egui::pos2(x, top_y), egui::vec2(selector_width, row_h));
+        x += selector_width + gap;
+        let phones_rect = egui::Rect::from_min_size(egui::pos2(x, top_y), egui::vec2(button_widths[0], row_h));
+        x += button_widths[0] + gap;
+        let rack_btn_rect = egui::Rect::from_min_size(egui::pos2(x, top_y), egui::vec2(button_widths[1], row_h));
+        x += button_widths[1] + gap;
+        let tray_rect = egui::Rect::from_min_size(egui::pos2(x, top_y), egui::vec2(button_widths[2], row_h));
+        x += button_widths[2] + gap;
+        let close_rect = egui::Rect::from_min_size(egui::pos2(x, top_y), egui::vec2(button_widths[3], row_h));
+        clipped_cell(ui, input_rect, "header_input", |child| {
             child.spacing_mut().item_spacing = egui::vec2(7.0, 0.0);
-            child.style_mut().spacing.button_padding = egui::vec2(6.0, 2.0);
             let (lrect, lr) = child.allocate_exact_size(egui::vec2(15.0, 15.0), egui::Sense::hover());
             let pulse = 0.65 + 0.35 * ((self.aurora_phase as f32) * 4.0).sin();
             let live_col = if self.engine.main_ok {
@@ -1608,79 +1669,93 @@ impl VoiceApp {
             let lp = child.painter();
             lp.circle_filled(lrect.center(), 6.5, with_alpha(live_col, (110.0 * pulse) as u8));
             lp.circle_filled(lrect.center(), 3.0, live_col);
-            if lr.hovered() { let mut tip = self.status_message.clone();
-            if !self.engine.last_error.is_empty() {
-                tip.push_str("\nОшибка: ");
-                tip.push_str(&self.engine.last_error);
-            }
-            tip.push_str(&format!("\nDSP {}% · очередь {} мс", self.meters.dsp_load_percent() as u32, self.meters.in_fill_samples() / 48));
-            let dropped = self.meters.dropped_main_blocks() + self.meters.dropped_monitor_blocks();
-            if dropped > 0 {
-                tip.push_str(&format!("\nПропущено блоков: {dropped}"));
-            }
-            if self.needs_restart {
-                tip.push_str("\nУстройства применятся после перезапуска ядра сверху в рэке справа.");
-            }
-            lr.on_hover_text(tip); }
-            let right_w = 30.0 + 48.0 + 22.0 + 22.0 + 21.0;
-            let pill_w = (((w - 20.0) - 15.0 - right_w - 21.0) / 2.0).clamp(36.0, 150.0);
-            if device_combo(&mut child, "hdr_in_dev", &mut self.config.input_device, &self.input_devices, "Микрофон", "Вход: ", "Вход: ", pill_w) { dev_changed = true; }
-            if device_combo(&mut child, "hdr_out_dev", &mut self.config.output_device, &self.output_devices, "VB-CABLE", "Выход: ", "Выход в Discord: ", pill_w) { dev_changed = true; }
-            let spacer = (child.available_width() - right_w).max(0.0);
-            child.add_space(spacer);
-            let mon_now = self.config.monitor_enabled;
-            let (mc, _mr) = icon_btn(&mut child, 0, "Прослушка в наушниках", mon_now, egui::vec2(30.0, 28.0), mon_now);
-            if mc {
-                mon_clicked = true;
-            }
-            let (rrect, rresp) = child.allocate_exact_size(egui::vec2(48.0, 28.0), egui::Sense::click());
-            let rp = child.painter();
-            let rack_active = self.rack_open;
-            rp.rect_filled(rrect, 8.0, if rack_active { rgba(94, 158, 255, 46) } else if rresp.hovered() { rgba(255, 255, 255, 28) } else { rgba(255, 255, 255, 18) });
-            if rack_active {
-                rp.rect_stroke(rrect, 8.0, egui::Stroke::new(1.0, egui::Color32::from_rgb(94, 158, 255)), egui::StrokeKind::Inside);
-            }
-            let rcol = if rack_active { egui::Color32::from_rgb(168, 203, 255) } else { C_SOFT };
-            line_icon(&rp, egui::pos2(rrect.left() + 12.0, rrect.center().y), 6, rcol);
-            rp.text(egui::pos2(rrect.left() + 22.0, rrect.center().y), egui::Align2::LEFT_CENTER, "Рэк", egui::FontId::proportional(12.0), if rack_active { egui::Color32::from_rgb(168, 203, 255) } else { C_WHITE });
-            if self.needs_restart {
-                let dp = egui::pos2(rrect.right() - 8.0, rrect.top() + 8.0);
-                rp.circle_filled(dp, 5.0, rgba(251, 191, 36, 60));
-                rp.circle_filled(dp, 3.0, C_AMBER);
-            }
-            if rresp.hovered() { rresp.clone().on_hover_text(if self.rack_open { "Свернуть DSP-рэк (компактный пульт)" } else { "Раскрыть DSP-рэк справа" }); }
-            if rresp.clicked() {
-                rack_clicked = true;
-            }
-            for kind in [9u8, 10u8] {
-                let (wrect, w_resp) = child.allocate_exact_size(egui::vec2(22.0, 26.0), egui::Sense::click());
-                let wp = child.painter();
-                let fill = if kind == 10 && w_resp.hovered() {
-                    rgba(255, 90, 90, 60)
-                } else if w_resp.hovered() {
-                    rgba(255, 255, 255, 14)
-                } else {
-                    rgba(255, 255, 255, 0)
-                };
-                wp.rect_filled(wrect, 8.0, fill);
-                line_icon(&wp, wrect.center(), kind, C_SOFT);
-                w_resp.clone().on_hover_text(match kind {
-                    9 => "Спрятать в системный трей",
-                    _ => "Закрыть приложение",
-                });
-                if w_resp.clicked() {
-                    match kind {
-                        9 => self.hide_to_tray(&ctx),
-                        _ => {
-                            let _ = save_config(&self.config);
-                            self.soundpad.flush_save();
-                            self.exit_requested = true;
-                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                        }
-                    }
+            if lr.hovered() {
+                let mut tip = self.status_message.clone();
+                if !self.engine.last_error.is_empty() {
+                    tip.push_str("\nОшибка: ");
+                    tip.push_str(&self.engine.last_error);
                 }
+                tip.push_str(&format!("\nDSP {}% · очередь {} мс", self.meters.dsp_load_percent() as u32, self.meters.in_fill_samples() / 48));
+                let dropped = self.meters.dropped_main_blocks() + self.meters.dropped_monitor_blocks();
+                if dropped > 0 {
+                    tip.push_str(&format!("\nПропущено блоков: {dropped}"));
+                }
+                if self.needs_restart {
+                    tip.push_str("\nУстройства применятся после перезапуска ядра сверху в рэке справа.");
+                }
+                lr.on_hover_text(tip);
             }
-
+            let combo_w = (selector_width - 22.0).max(1.0);
+            if device_combo(child, "hdr_in_dev", &mut self.config.input_device, &self.input_devices, "Микрофон", "Вход: ", combo_w) {
+                dev_changed = true;
+            }
+        });
+        clipped_cell(ui, output_rect, "header_output", |child| {
+            child.spacing_mut().button_padding = egui::vec2(3.0 * scale, 2.0);
+            if device_combo(child, "hdr_out_dev", &mut self.config.output_device, &self.output_devices, "VB-CABLE", "Выход: ", selector_width) {
+                dev_changed = true;
+            }
+        });
+        if clipped_cell(ui, phones_rect, "header_headphones", |child| {
+            let (rect, resp) = child.allocate_exact_size(phones_rect.size(), egui::Sense::click());
+            let painter = child.painter();
+            let fill = if mon_now {
+                rgba(94, 158, 255, 46)
+            } else if resp.hovered() {
+                rgba(255, 255, 255, 26)
+            } else {
+                rgba(255, 255, 255, 13)
+            };
+            painter.rect_filled(rect, 8.0, fill);
+            let stroke_col = if mon_now { egui::Color32::from_rgb(94, 158, 255) } else { rgba(255, 255, 255, 30) };
+            painter.rect_stroke(rect, 8.0, egui::Stroke::new(1.0, stroke_col), egui::StrokeKind::Inside);
+            let icon_col = if mon_now { egui::Color32::from_rgb(168, 203, 255) } else { C_SOFT };
+            line_icon(&painter, rect.center(), 0, icon_col);
+            resp.clone().on_hover_text("Прослушка в наушниках");
+            resp.clicked()
+        }) {
+            mon_clicked = true;
+        }
+        if clipped_cell(ui, rack_btn_rect, "header_rack", |child| {
+            let clicked = glass_btn(child, "Рэк", rack_btn_rect.size(), if rack_now { 1 } else { 0 }, true)
+                .on_hover_text(if rack_now { "Свернуть DSP-рэк (компактный пульт)" } else { "Раскрыть DSP-рэк справа" })
+                .clicked();
+            if needs_restart {
+                let dp = egui::pos2(rack_btn_rect.right() - 8.0, rack_btn_rect.top() + 8.0);
+                child.painter().circle_filled(dp, 3.0, C_AMBER);
+            }
+            clicked
+        }) {
+            rack_clicked = true;
+        }
+        if clipped_cell(ui, tray_rect, "header_tray", |child| {
+            glass_btn(child, "Трей", tray_rect.size(), 0, true)
+                .on_hover_text("Спрятать в системный трей")
+                .clicked()
+        }) {
+            tray_clicked = true;
+        }
+        if clipped_cell(ui, close_rect, "header_close", |child| {
+            let (rect, resp) = child.allocate_exact_size(close_rect.size(), egui::Sense::click());
+            let painter = child.painter();
+            let fill = if resp.hovered() { rgba(255, 90, 90, 60) } else { rgba(255, 255, 255, 13) };
+            painter.rect_filled(rect, 8.0, fill);
+            painter.rect_stroke(rect, 8.0, egui::Stroke::new(1.0, rgba(255, 255, 255, 30)), egui::StrokeKind::Inside);
+            let center = rect.center();
+            let half = 4.5;
+            let stroke = egui::Stroke::new(1.5, C_WHITE);
+            painter.line_segment(
+                [egui::pos2(center.x - half, center.y - half), egui::pos2(center.x + half, center.y + half)],
+                stroke,
+            );
+            painter.line_segment(
+                [egui::pos2(center.x - half, center.y + half), egui::pos2(center.x + half, center.y - half)],
+                stroke,
+            );
+            resp.clone().on_hover_text("Закрыть приложение");
+            resp.clicked()
+        }) {
+            close_clicked = true;
         }
         if dev_changed {
             self.needs_restart = true;
@@ -1692,15 +1767,24 @@ impl VoiceApp {
         }
         if rack_clicked {
             self.rack_open = !self.rack_open;
-            let sz = if self.rack_open { egui::vec2(880.0, 620.0) } else { egui::vec2(420.0, 580.0) };
+            let sz = if self.rack_open { egui::vec2(920.0, 620.0) } else { egui::vec2(460.0, 580.0) };
             ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(sz));
+        }
+        if tray_clicked {
+            self.hide_to_tray(&ctx);
+        }
+        if close_clicked {
+            let _ = save_config(&self.config);
+            self.soundpad.flush_save();
+            self.exit_requested = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
         if drag_resp.drag_started_by(egui::PointerButton::Primary) {
             ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
         }
     }
-
 }
+
 impl VoiceApp {
     fn desk_page(&mut self, ui: &mut egui::Ui, rect: egui::Rect) {
         let hero_h = (rect.height() * 0.18).clamp(88.0, 132.0);
@@ -1736,8 +1820,9 @@ impl VoiceApp {
         let mut pending_u: Option<usize> = None;
         let mut plus_clicked = false;
         let mut plus_rect: Option<egui::Rect> = None;
+        let presets_h: f32;
         {
-            let shorts = ["Дальний", "Discord", "Диктор", "Шёпот", "Гейминг", "Баритон", "Рация", "Мегафон", "Демон", "Гелий"];
+            let shorts = ["Дальний", "Discord", "Ноутбук", "Диктор", "Шёпот", "Гейминг", "Баритон", "Рация", "Мегафон", "Демон", "Гелий"];
             let mut items: Vec<(std::borrow::Cow<'static, str>, bool, usize, f32, bool)> = Vec::new();
             for (i, (name, cfg)) in self.factory.iter().enumerate() {
                 let label = shorts.get(i).map(|s| std::borrow::Cow::Borrowed(*s)).unwrap_or_else(|| std::borrow::Cow::Owned(truncate_chars(name, 14)));
@@ -1749,30 +1834,37 @@ impl VoiceApp {
                 let cw = ((label.chars().count() as f32) * 6.4 + 24.0).clamp(50.0, 150.0);
                 items.push((label, false, i, cw, self.preset_sel == Some((false, i)) || (self.preset_sel.is_none() && self.preset_match(&p.config))));
             }
-            let mut rows: Vec<Vec<(std::borrow::Cow<'static, str>, bool, usize, f32, bool)>> = vec![Vec::new(), Vec::new()];
-            let mut row = 0usize;
-            let mut row_w = 0.0f32;
-            for item in items {
-                let cw = item.3;
-                if row == 0 && row_w + cw > rect.width() {
-                    row = 1;
-                    row_w = 0.0;
+            let mut wrap_rows = 1usize;
+            let mut wrap_w = 0.0f32;
+            for item in &items {
+                let need = if wrap_w > 0.0 { wrap_w + 8.0 + item.3 } else { item.3 };
+                if wrap_w > 0.0 && need > rect.width() {
+                    wrap_rows += 1;
+                    wrap_w = item.3;
+                } else {
+                    wrap_w = need;
                 }
-                if row >= 2 || row_w + cw > rect.width() {
-                    break;
-                }
-                row_w += cw + 8.0;
-                rows[row].push(item);
             }
-            let last_w = rows[1].iter().map(|it| it.3).sum::<f32>() + 8.0 * (rows[1].len().saturating_sub(1) as f32);
-            let show_plus = last_w + 46.0 <= rect.width();
-            for r in 0..2 {
-                let rrect = egui::Rect::from_min_size(egui::pos2(rect.left(), y + (r as f32) * 32.0), egui::vec2(rect.width(), 26.0));
-                let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rrect).layout(egui::Layout::left_to_right(egui::Align::Center)));
-                child.spacing_mut().item_spacing = egui::vec2(8.0, 0.0);
-                for (label, is_factory, idx, cw, active) in &rows[r] {
-                    let (crect, cresp) = child.allocate_exact_size(egui::vec2(*cw, 26.0), egui::Sense::click());
-                    let cp = child.painter();
+            let plus_need = if wrap_w > 0.0 { wrap_w + 8.0 + 38.0 } else { 38.0 };
+            if wrap_w > 0.0 && plus_need > rect.width() {
+                wrap_rows += 1;
+            }
+            presets_h = wrap_rows as f32 * 26.0 + (wrap_rows.saturating_sub(1) as f32) * 6.0;
+            let presets_rect = egui::Rect::from_min_size(
+                egui::pos2(rect.left(), y),
+                egui::vec2(rect.width(), presets_h + 4.0),
+            );
+            let mut child = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(presets_rect)
+                    .layout(egui::Layout::left_to_right(egui::Align::Center)),
+            );
+            child.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
+            child.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
+                for (label, is_factory, idx, cw, active) in &items {
+                    let (crect, cresp) = ui.allocate_exact_size(egui::vec2(*cw, 26.0), egui::Sense::click());
+                    let cp = ui.painter();
                     let fill = if *active {
                         rgba(94, 158, 255, 46)
                     } else if cresp.hovered() {
@@ -1794,18 +1886,16 @@ impl VoiceApp {
                         }
                     }
                 }
-                if r == 1 && show_plus {
-                    let (prect, presp) = child.allocate_exact_size(egui::vec2(38.0, 26.0), egui::Sense::click());
-                    let pp = child.painter();
-                    pp.rect_filled(prect, 8.0, if presp.hovered() { rgba(255, 255, 255, 28) } else { rgba(255, 255, 255, 18) });
-                    pp.text(prect.center(), egui::Align2::CENTER_CENTER, "+", egui::FontId::proportional(14.0), C_WHITE);
-                    if presp.hovered() { presp.clone().on_hover_text("Сохранить текущий набор как пользовательский пресет"); }
-                    if presp.clicked() {
-                        plus_clicked = true;
-                    }
-                    plus_rect = Some(prect);
+                let (prect, presp) = ui.allocate_exact_size(egui::vec2(38.0, 26.0), egui::Sense::click());
+                let pp = ui.painter();
+                pp.rect_filled(prect, 8.0, if presp.hovered() { rgba(255, 255, 255, 28) } else { rgba(255, 255, 255, 18) });
+                pp.text(prect.center(), egui::Align2::CENTER_CENTER, "+", egui::FontId::proportional(14.0), C_WHITE);
+                if presp.hovered() { presp.clone().on_hover_text("Сохранить текущий набор как пользовательский пресет"); }
+                if presp.clicked() {
+                    plus_clicked = true;
                 }
-            }
+                plus_rect = Some(prect);
+            });
         }
         if let Some(i) = pending_f {
             if let Some((name, cfg)) = self.factory.get(i).cloned() {
@@ -1869,7 +1959,7 @@ impl VoiceApp {
                 }
             }
         }
-        y += 72.0;
+        y += presets_h + 8.0;
         {
             let srect = egui::Rect::from_min_size(egui::pos2(rect.left(), y), egui::vec2(rect.width(), 30.0));
             let mut og = self.config.output_gain_db;
@@ -1957,95 +2047,9 @@ impl VoiceApp {
         }
 
         if open_myinst {
-            self.myinst_open = !self.myinst_open;
-            if self.myinst_open && self.myinst_results.is_empty() && !self.myinst_loading {
+            self.myinst_open = true;
+            if self.myinst_results.is_empty() && !self.myinst_loading {
                 self.launch_myinst_search();
-            }
-        }
-        self.poll_myinst();
-        if self.myinst_open {
-            let win = ui.max_rect();
-            let panel_w = (win.width() - 16.0).min(480.0);
-            let px = ((win.left() + win.right()) / 2.0 - panel_w / 2.0).max(8.0);
-            let mut search_req = false;
-            let mut close_req = false;
-            let mut preview_req: Option<String> = None;
-            let mut save_req: Option<(String, String)> = None;
-            egui::Area::new(egui::Id::NULL.with("myinst_panel"))
-                .order(egui::Order::Foreground)
-                .fixed_pos(egui::pos2(px, win.top() + 48.0))
-                .show(ui.ctx(), |ui| {
-                    egui::Frame::new()
-                        .fill(rgba(24, 24, 28, 252))
-                        .stroke(egui::Stroke::new(1.0, rgba(255, 255, 255, 20)))
-                        .corner_radius(14.0)
-                        .inner_margin(egui::Margin::same(14))
-                        .show(ui, |ui| {
-                            ui.set_width(panel_w - 28.0);
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing = egui::vec2(8.0, 0.0);
-                                ui.label(egui::RichText::new("MyInstants — поиск мемов").size(13.0).strong().color(C_WHITE));
-                                let sp = (ui.available_width() - 28.0).max(0.0);
-                                ui.add_space(sp);
-                                if glass_btn(ui, "×", egui::vec2(26.0, 24.0), 0, true).clicked() {
-                                    close_req = true;
-                                }
-                            });
-                            ui.add_space(8.0);
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing = egui::vec2(8.0, 0.0);
-                                let resp = ui.add(egui::TextEdit::singleline(&mut self.myinst_query).hint_text("Запрос, например: airhorn").desired_width((panel_w - 118.0).max(120.0)));
-                                if resp.has_focus() && ui.ctx().input(|i| i.key_pressed(egui::Key::Enter)) {
-                                    search_req = true;
-                                }
-                                if glass_btn(ui, "Найти", egui::vec2(76.0, 26.0), 1, true).clicked() {
-                                    search_req = true;
-                                }
-                            });
-                            ui.add_space(6.0);
-                            if !self.myinst_status.is_empty() {
-                                ui.label(egui::RichText::new(self.myinst_status.clone()).size(11.0).monospace().color(C_MUTED));
-                            }
-                            ui.add_space(4.0);
-                            egui::ScrollArea::vertical().max_height(280.0).show(ui, |ui| {
-                                ui.set_width(ui.available_width());
-                                if self.myinst_loading && self.myinst_results.is_empty() {
-                                    ui.label(egui::RichText::new("Загрузка…").size(12.0).color(C_MUTED));
-                                } else if self.myinst_results.is_empty() {
-                                    ui.label(egui::RichText::new("Ничего не найдено — попробуйте другой запрос").size(12.0).color(C_MUTED));
-                                } else {
-                                    for idx in 0..self.myinst_results.len() { let (name, url) = &self.myinst_results[idx];
-                                        ui.horizontal(|ui| {
-                                            ui.spacing_mut().item_spacing = egui::vec2(8.0, 0.0);
-                                            let name_w = (ui.available_width() - 118.0).max(50.0);
-                                            let (nrect, nr) = ui.allocate_exact_size(egui::vec2(name_w, 24.0), egui::Sense::hover());
-                                            let max_chars = ((name_w / 6.2) as usize).max(6);
-                                            ui.painter().with_clip_rect(nrect).text(nrect.left_center(), egui::Align2::LEFT_CENTER, truncate_chars(&name, max_chars), egui::FontId::proportional(12.0), C_WHITE);
-                                            if nr.hovered() { nr.on_hover_text(name.clone()); }
-                                            if glass_btn(ui, "▶", egui::vec2(36.0, 24.0), 0, true).on_hover_text("Предпрослушка без сохранения на диск").clicked() {
-                                                preview_req = Some(url.clone());
-                                            }
-                                            if glass_btn(ui, "+ Пэд", egui::vec2(66.0, 24.0), 1, true).on_hover_text("Скачать в папку sounds и загрузить в свободный пэд").clicked() {
-                                                save_req = Some((name.clone(), url.clone()));
-                                            }
-                                        });
-                                        ui.add_space(4.0);
-                                    }
-                                }
-                            });
-                        });
-                });
-            if search_req {
-                self.launch_myinst_search();
-            }
-            if let Some(url) = preview_req {
-                self.launch_myinst_preview(url);
-            }
-            if let Some((name, url)) = save_req {
-                self.launch_myinst_save(url, name);
-            }
-            if close_req {
-                self.myinst_open = false;
             }
         }
         y += 28.0;
@@ -2372,7 +2376,7 @@ impl VoiceApp {
                 let slot = 40.0;
                 cfg_slider(&mut body, &mut self.dirty, "rk_input_gain", &mut self.config.input_gain_db, -12.0..=36.0, 0.0, "Input Gain", "dB", bw, slot);
                 let mut mix_pct = self.config.noise_mix * 100.0;
-                if neon_slider(&mut body, "rk_noise_mix", &mut mix_pct, 0.0..=100.0, 100.0, "RNNoise", "%", bw, slot) {
+                if neon_slider(&mut body, "rk_noise_mix", &mut mix_pct, 0.0..=100.0, 65.0, "RNNoise", "%", bw, slot) {
                     self.config.noise_mix = (mix_pct / 100.0).clamp(0.0, 1.0);
                     self.dirty = true;
                 }
@@ -2400,7 +2404,7 @@ impl VoiceApp {
                         self.touch();
                     }
                 }
-                cfg_slider(&mut body, &mut self.dirty, "rk_gate_thr", &mut self.config.gate_threshold_db, -70.0..=-10.0, -45.0, "Порог гейта", "dB", bw, slot);
+                cfg_slider(&mut body, &mut self.dirty, "rk_gate_thr", &mut self.config.gate_threshold_db, -70.0..=-10.0, -42.0, "Порог гейта", "dB", bw, slot);
                 let (mrect, _mr) = body.allocate_exact_size(egui::vec2(bw, 24.0), egui::Sense::hover());
                 let mp = body.painter();
                 mp.text(egui::pos2(mrect.left(), mrect.center().y), egui::Align2::LEFT_CENTER, "Вход", egui::FontId::proportional(11.0), C_MUTED);
@@ -2470,28 +2474,44 @@ impl VoiceApp {
             }
             ui.add_space(12.0);
             {
-                let (r, _r3) = ui.allocate_exact_size(egui::vec2(w, 330.0), egui::Sense::hover());
-                let mut eq_on = self.config.low_shelf_enabled || self.config.mid_enabled || self.config.high_shelf_enabled;
+                let (r, _r3) = ui.allocate_exact_size(egui::vec2(w, 438.0), egui::Sense::hover());
+                let mut eq_on = self.config.low_shelf_enabled || self.config.lowmid_enabled || self.config.mid_enabled || self.config.presence_enabled || self.config.high_shelf_enabled;
                 let eq_led = eq_on;
                 let (mut body, ch2) = begin_card(ui, r, "Тембр", C_PINK, eq_led, Some(&mut eq_on), None);
                 if ch2 {
                     self.config.low_shelf_enabled = eq_on;
                     self.config.mid_enabled = eq_on;
+                    self.config.lowmid_enabled = eq_on;
+                    self.config.presence_enabled = eq_on;
                     self.config.high_shelf_enabled = eq_on;
                     self.touch();
                 }
                 let bw = (r.width() - 24.0).max(120.0);
-                let (crect, _cr) = body.allocate_exact_size(egui::vec2(bw, 118.0), egui::Sense::hover());
+                let (crect, _cr) = body.allocate_exact_size(egui::vec2(bw, 160.0), egui::Sense::hover());
                 draw_silk_spectrum(body.painter(), crect, &self.fft.levels, &self.fft_in.levels, 1.0, 0.0, 0.4);
                 if eq_curve(&mut body, crect, &mut self.config) {
                     self.dirty = true;
                 }
                 body.add_space(8.0);
                 let slot = 36.0;
-                cfg_slider(&mut body, &mut self.dirty, "rk_eq_low", &mut self.config.low_shelf_gain_db, -15.0..=15.0, 0.0, "Low", "dB", bw, slot);
-                cfg_slider(&mut body, &mut self.dirty, "rk_eq_mid_freq", &mut self.config.mid_freq, 400.0..=2500.0, 1000.0, "Mid (частота)", "Hz", bw, slot);
-                cfg_slider(&mut body, &mut self.dirty, "rk_eq_mid_gain", &mut self.config.mid_gain_db, -15.0..=15.0, 0.0, "Mid (усиление)", "dB", bw, slot);
-                cfg_slider(&mut body, &mut self.dirty, "rk_eq_high", &mut self.config.high_shelf_gain_db, -15.0..=15.0, 0.0, "High", "dB", bw, slot);
+                cfg_slider(&mut body, &mut self.dirty, "rk_eq_low", &mut self.config.low_shelf_gain_db, -18.0..=18.0, 0.0, "Low", "dB", bw, slot);
+                cfg_slider(&mut body, &mut self.dirty, "rk_eq_lowmid", &mut self.config.lowmid_gain_db, -18.0..=18.0, 0.0, "Low-Mid", "dB", bw, slot);
+                cfg_slider(&mut body, &mut self.dirty, "rk_eq_mid", &mut self.config.mid_gain_db, -18.0..=18.0, 0.0, "Mid", "dB", bw, slot);
+                cfg_slider(&mut body, &mut self.dirty, "rk_eq_pres", &mut self.config.presence_gain_db, -18.0..=18.0, 0.0, "Presence", "dB", bw, slot);
+                cfg_slider(&mut body, &mut self.dirty, "rk_eq_air", &mut self.config.high_shelf_gain_db, -18.0..=18.0, 0.0, "Air", "dB", bw, slot);
+                body.add_space(8.0);
+                let mut eqm: Option<u8> = None;
+                body.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(8.0, 0.0);
+                    let mw = ((bw - 24.0) / 4.0).max(60.0);
+                    if glass_btn(ui, "Плоский", egui::vec2(mw, 26.0), 0, true).clicked() { eqm = Some(0); }
+                    if glass_btn(ui, "Радиоведущий", egui::vec2(mw, 26.0), 0, true).clicked() { eqm = Some(1); }
+                    if glass_btn(ui, "Убрать бубнёж", egui::vec2(mw, 26.0), 0, true).clicked() { eqm = Some(2); }
+                    if glass_btn(ui, "Чёткий Discord", egui::vec2(mw, 26.0), 0, true).clicked() { eqm = Some(3); }
+                });
+                if let Some(w) = eqm {
+                    self.eq_macro(w);
+                }
             }
             ui.add_space(12.0);
             {
@@ -2623,6 +2643,129 @@ impl VoiceApp {
 }
 
 impl VoiceApp {
+    fn myinst_search_screen(&mut self, ui: &mut egui::Ui, rect: egui::Rect) {
+        let clip = ui.clip_rect().intersect(rect);
+        let mut body = ui.new_child(
+            egui::UiBuilder::new()
+                .id_salt("myinst_search_body")
+                .max_rect(rect)
+                .layout(egui::Layout::top_down(egui::Align::Min)),
+        );
+        body.set_clip_rect(clip);
+        body.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
+        body.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+        let input_w = (rect.width() - 76.0 - 34.0 - 16.0).max(120.0);
+        let mut search_req = false;
+        let mut close_req = false;
+        let mut preview_req: Option<String> = None;
+        let mut save_req: Option<(String, String)> = None;
+        body.horizontal(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(8.0, 0.0);
+            let resp = ui.add(
+                egui::TextEdit::singleline(&mut self.myinst_query)
+                    .hint_text("Запрос, например: airhorn")
+                    .desired_width(input_w),
+            );
+            if resp.has_focus() && ui.ctx().input(|i| i.key_pressed(egui::Key::Enter)) {
+                search_req = true;
+            }
+            if glass_btn(ui, "Найти", egui::vec2(76.0, 28.0), 1, true).clicked() {
+                search_req = true;
+            }
+            if glass_btn(ui, "×", egui::vec2(34.0, 28.0), 0, true).on_hover_text("Назад к пэдам").clicked() {
+                close_req = true;
+            }
+        });
+        if !self.myinst_status.is_empty() {
+            let status = self.myinst_status.clone();
+            body.add_sized(
+                egui::vec2(body.available_width(), 18.0),
+                egui::Label::new(status).wrap_mode(egui::TextWrapMode::Truncate),
+            );
+        }
+        body.separator();
+        let remaining_height = body.available_height().max(0.0);
+        let total_rows = self.myinst_results.len();
+        egui::ScrollArea::vertical()
+            .id_salt("myinstants_results")
+            .auto_shrink([false, false])
+            .max_height(remaining_height)
+            .show_rows(&mut body, 34.0, total_rows, |ui, visible_rows| {
+                for idx in visible_rows {
+                    let Some((name, url)) = self.myinst_results.get(idx) else {
+                        continue;
+                    };
+                    let width = ui.available_width();
+                    let (row, _row_resp) = ui.allocate_exact_size(egui::vec2(width, 34.0), egui::Sense::hover());
+                    let gap = 4.0;
+                    let play_width = 34.0;
+                    let add_width = 68.0;
+                    let add_rect = egui::Rect::from_min_size(
+                        egui::pos2(row.right() - add_width, row.top()),
+                        egui::vec2(add_width, row.height()),
+                    );
+                    let play_rect = egui::Rect::from_min_size(
+                        egui::pos2(add_rect.left() - gap - play_width, row.top()),
+                        egui::vec2(play_width, row.height()),
+                    );
+                    let title_rect = egui::Rect::from_min_size(
+                        egui::pos2(row.left(), row.top()),
+                        egui::vec2((play_rect.left() - gap - row.left()).max(0.0), row.height()),
+                    );
+                    clipped_cell(ui, title_rect, ("search_title", idx), |child| {
+                        let clean = name.replace(['\r', '\n'], " ");
+                        let resp = child.add_sized(
+                            title_rect.size(),
+                            egui::Label::new(clean).wrap_mode(egui::TextWrapMode::Truncate),
+                        );
+                        resp.on_hover_text(name.clone());
+                    });
+                    let playing = self.myinst_preview_url.as_deref() == Some(url.as_str())
+                        && self.myinst_preview_until.map(|tt| tt > Instant::now()).unwrap_or(false);
+                    let play_clicked = clipped_cell(ui, play_rect, ("search_play", idx), |child| {
+                        let (prect, presp) = child.allocate_exact_size(play_rect.size(), egui::Sense::click());
+                        let pp = child.painter();
+                        pp.rect_filled(prect, 8.0, if presp.hovered() { rgba(255, 255, 255, 26) } else { rgba(255, 255, 255, 13) });
+                        pp.rect_stroke(prect, 8.0, egui::Stroke::new(1.0, rgba(255, 255, 255, 30)), egui::StrokeKind::Inside);
+                        if playing {
+                            pp.rect_filled(egui::Rect::from_center_size(prect.center(), egui::vec2(9.0, 9.0)), 1.5, C_WHITE);
+                        } else {
+                            let c = prect.center();
+                            pp.add(egui::Shape::convex_polygon(
+                                vec![egui::pos2(c.x - 4.0, c.y - 6.0), egui::pos2(c.x - 4.0, c.y + 6.0), egui::pos2(c.x + 6.0, c.y)],
+                                C_WHITE,
+                                egui::Stroke::NONE,
+                            ));
+                        }
+                        presp.clone().on_hover_text("Предпрослушка без сохранения на диск");
+                        presp.clicked()
+                    });
+                    let add_clicked = clipped_cell(ui, add_rect, ("search_add", idx), |child| {
+                        glass_btn(child, "+ Пэд", add_rect.size(), 1, true)
+                            .on_hover_text("Скачать в папку sounds и загрузить в свободный пэд")
+                            .clicked()
+                    });
+                    if play_clicked {
+                        preview_req = Some(url.clone());
+                    } else if add_clicked {
+                        save_req = Some((name.clone(), url.clone()));
+                    }
+                }
+            });
+        if search_req {
+            self.launch_myinst_search();
+        }
+        if let Some(url) = preview_req {
+            self.launch_myinst_preview(url);
+        }
+        if let Some((name, url)) = save_req {
+            self.launch_myinst_save(url, name);
+        }
+        if close_req {
+            self.myinst_open = false;
+        }
+    }
+
     fn launch_myinst_search(&mut self) {
         if self.myinst_loading {
             return;
@@ -2650,6 +2793,8 @@ impl VoiceApp {
         let (tx, rx) = std::sync::mpsc::channel();
         self.myinst_rx = Some(rx);
         self.myinst_status = String::from("Загрузка превью…");
+        self.myinst_preview_url = Some(url.clone());
+        self.myinst_preview_until = None;
         std::thread::spawn(move || {
             let msg = match myinst_download(&url, 16 * 1024 * 1024) {
                 Ok(bytes) => match crate::soundpad::decode_bytes(bytes, "mp3") {
@@ -2701,11 +2846,15 @@ impl VoiceApp {
                 MyinstMsg::Results(list) => {
                     self.myinst_results = list;
                     self.myinst_loading = false;
+                    self.myinst_preview_url = None;
+                    self.myinst_preview_until = None;
                     self.myinst_status = format!("Найдено: {}", self.myinst_results.len());
                 }
                 MyinstMsg::PreviewReady(samples) => {
+                    let secs = samples.len() as f32 / 48000.0;
                     self.soundpad.preview(samples);
                     self.myinst_status = String::from("Предпрослушка…");
+                    self.myinst_preview_until = Some(Instant::now() + Duration::from_secs_f32(secs));
                 }
                 MyinstMsg::Saved(path) => {
                     let mut target: Option<usize> = None;
@@ -2739,6 +2888,7 @@ impl VoiceApp {
                 }
                 MyinstMsg::Failed(e) => {
                     self.myinst_loading = false;
+                    self.myinst_preview_until = None;
                     self.myinst_status = e;
                 }
             }
@@ -2895,6 +3045,7 @@ impl eframe::App for VoiceApp {
             ctx.request_repaint_after(Duration::from_millis(55));
         }
         self.poll(focused);
+        self.poll_myinst();
         self.soundpad_input(&ctx);
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(egui::Color32::TRANSPARENT).inner_margin(egui::Margin::same(0)))
@@ -2902,14 +3053,22 @@ impl eframe::App for VoiceApp {
                 self.draw_bg(ui);
                 self.header_bar(ui);
                 let rest = ui.available_rect_before_wrap();
-                let main_w = if self.rack_open { 404.0 } else { (rest.width() - 24.0).max(280.0) };
-                let main_rect = egui::Rect::from_min_size(egui::pos2(rest.left() + 12.0, rest.top() + 8.0), egui::vec2(main_w, (rest.height() - 16.0).max(200.0)));
-                self.desk_page(ui, main_rect);
-                if self.rack_open {
-                    let rack_left = main_rect.right() + 12.0;
-                    let rack_w = (rest.right() - 12.0 - rack_left).max(200.0);
-                    let rack_rect = egui::Rect::from_min_size(egui::pos2(rack_left, rest.top() + 8.0), egui::vec2(rack_w, (rest.height() - 16.0).max(200.0)));
-                    self.rack_page(ui, rack_rect);
+                if self.myinst_open {
+                    let search_rect = egui::Rect::from_min_max(
+                        egui::pos2(rest.left() + 12.0, rest.top() + 8.0),
+                        egui::pos2(rest.right() - 12.0, rest.bottom() - 12.0),
+                    );
+                    self.myinst_search_screen(ui, search_rect);
+                } else {
+                    let main_w = if self.rack_open { 404.0 } else { (rest.width() - 24.0).max(280.0) };
+                    let main_rect = egui::Rect::from_min_size(egui::pos2(rest.left() + 12.0, rest.top() + 8.0), egui::vec2(main_w, (rest.height() - 16.0).max(200.0)));
+                    self.desk_page(ui, main_rect);
+                    if self.rack_open {
+                        let rack_left = main_rect.right() + 12.0;
+                        let rack_w = (rest.right() - 12.0 - rack_left).max(200.0);
+                        let rack_rect = egui::Rect::from_min_size(egui::pos2(rack_left, rest.top() + 8.0), egui::vec2(rack_w, (rest.height() - 16.0).max(200.0)));
+                        self.rack_page(ui, rack_rect);
+                    }
                 }
                 if self.config != self.prev_config {
                     self.shared.apply(&self.config);

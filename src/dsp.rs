@@ -1,4 +1,7 @@
-use crate::state::{db_to_linear, linear_to_db, DspParams, Meters, SharedParams, SAMPLE_RATE};
+use crate::state::{
+    db_to_linear, eq_coefficients, linear_to_db, Biquad as EqCoeffs, EqBand, EqKind,
+    Meters, SharedParams, DEFAULT_BANDS, SAMPLE_RATE,
+};
 use biquad::{Biquad, Coefficients, DirectForm1, Hertz, Type, Q_BUTTERWORTH_F32};
 use nnnoiseless::DenoiseState;
 use std::sync::atomic::Ordering;
@@ -9,19 +12,13 @@ const RN_FRAME: usize = 480;
 #[derive(Clone, Copy, PartialEq)]
 enum BandKind {
     HighPass,
-    LowShelf,
-    Peaking,
-    HighShelf,
 }
 
-fn make_coeffs(kind: BandKind, freq: f32, gain_db: f32, q: f32) -> Coefficients<f32> {
+fn make_coeffs(kind: BandKind, freq: f32, _gain_db: f32, q: f32) -> Coefficients<f32> {
     let fs = Hertz::<f32>::from_hz(SAMPLE_RATE as f32).unwrap();
     let f0 = Hertz::<f32>::from_hz(freq.max(1.0)).unwrap();
     let filter_type = match kind {
         BandKind::HighPass => Type::HighPass,
-        BandKind::LowShelf => Type::LowShelf(gain_db),
-        BandKind::Peaking => Type::PeakingEQ(gain_db),
-        BandKind::HighShelf => Type::HighShelf(gain_db),
     };
     Coefficients::<f32>::from_params(filter_type, fs, f0, q).unwrap_or(IDENTITY)
 }
@@ -64,114 +61,277 @@ impl Band {
     }
 }
 
-struct EqState {
-    hp: Band,
-    low: Band,
-    mid: Band,
-    high: Band,
+#[derive(Clone, Copy)]
+struct EqBiquadState {
+    z1: f64,
+    z2: f64,
 }
 
-impl EqState {
+impl EqBiquadState {
+    fn process(&mut self, x: f64, c: EqCoeffs) -> f64 {
+        let y = c.b0 * x + self.z1;
+        self.z1 = c.b1 * x - c.a1 * y + self.z2;
+        self.z2 = c.b2 * x - c.a2 * y;
+        y
+    }
+}
+
+struct Equalizer {
+    current: [EqBand; 5],
+    states: [EqBiquadState; 5],
+    coefficients: [EqCoeffs; 5],
+    count: u32,
+}
+
+impl Equalizer {
     fn new() -> Self {
-        Self { hp: Band::new(), low: Band::new(), mid: Band::new(), high: Band::new() }
+        let current = DEFAULT_BANDS.map(|b| b.sanitized());
+        Self {
+            coefficients: eq_coefficients(&current),
+            current,
+            states: [EqBiquadState { z1: 0.0, z2: 0.0 }; 5],
+            count: 0,
+        }
     }
 
-    fn update(&mut self, p: &DspParams) {
-        self.hp.update(BandKind::HighPass, p.hp_enabled, p.hp_freq, 0.0, Q_BUTTERWORTH_F32);
-        self.low.update(BandKind::LowShelf, p.low_shelf_enabled, 120.0, p.low_shelf_gain_db, Q_BUTTERWORTH_F32);
-        self.mid.update(BandKind::Peaking, p.mid_enabled, p.mid_freq, p.mid_gain_db, p.mid_q);
-        self.high.update(BandKind::HighShelf, p.high_shelf_enabled, 6000.0, p.high_shelf_gain_db, Q_BUTTERWORTH_F32);
-    }
-
-    fn process_hp(&mut self, x: f32) -> f32 {
-        self.hp.filter.run(x)
-    }
-
-    fn process_bands(&mut self, mut x: f32) -> f32 {
-        x = self.low.filter.run(x);
-        x = self.mid.filter.run(x);
-        x = self.high.filter.run(x);
-        x
+    fn process(&mut self, x: f32, targets: &[EqBand; 5]) -> f32 {
+        if self.count % 16 == 0 {
+            let alpha = 1.0 - (-(16.0 / 48_000.0) / 0.020_f64).exp();
+            for i in 0..5 {
+                let target = targets[i].sanitized();
+                let cur = &mut self.current[i];
+                cur.enabled = target.enabled;
+                cur.frequency *= (alpha * (target.frequency / cur.frequency).ln()).exp();
+                cur.gain_db += alpha * (target.gain_db - cur.gain_db);
+                cur.width *= (alpha * (target.width / cur.width).ln()).exp();
+            }
+            self.coefficients = eq_coefficients(&self.current);
+        }
+        self.count = self.count.wrapping_add(1);
+        let mut v = f64::from(x);
+        for i in 0..5 {
+            v = self.states[i].process(v, self.coefficients[i]);
+        }
+        v as f32
     }
 }
 
-struct RnDenoise {
-    state: Box<DenoiseState<'static>>,
-    in_buf: [f32; RN_FRAME],
-    out_buf: [f32; RN_FRAME],
+struct VoiceParams {
+    enabled: bool,
+    mix: f32,
+    gate_enabled: bool,
+    open_db: f32,
+    agc_enabled: bool,
+    agc_target_db: f32,
+}
+
+struct PendingFrame {
+    dry: [f32; RN_FRAME],
+    wet: [f32; RN_FRAME],
+    input_db: f32,
+    open: bool,
+    wet_cap: f32,
     vad: f32,
 }
 
-impl RnDenoise {
+struct NoiseMix {
+    state: Box<DenoiseState<'static>>,
+    delayed_dry: [f32; RN_FRAME],
+    has_delayed: bool,
+    pending: Option<PendingFrame>,
+    detector_power: f32,
+    gate_state: bool,
+    below_ms: u32,
+    gate_gain: f32,
+    agc_db: f32,
+    wet_gain: f32,
+    vad: f32,
+    gate_open: bool,
+}
+
+impl NoiseMix {
     fn new() -> Self {
         Self {
             state: DenoiseState::new(),
-            in_buf: [0.0; RN_FRAME],
-            out_buf: [0.0; RN_FRAME],
+            delayed_dry: [0.0; RN_FRAME],
+            has_delayed: false,
+            pending: None,
+            detector_power: 0.0,
+            gate_state: false,
+            below_ms: 0,
+            gate_gain: 0.001,
+            agc_db: 0.0,
+            wet_gain: 0.0,
             vad: 0.0,
+            gate_open: false,
         }
     }
 
     fn reset(&mut self) {
+        self.delayed_dry = [0.0; RN_FRAME];
+        self.has_delayed = false;
+        self.pending = None;
+        self.detector_power = 0.0;
+        self.gate_state = false;
+        self.below_ms = 0;
+        self.gate_gain = 0.001;
+        self.agc_db = 0.0;
+        self.wet_gain = 0.0;
         self.vad = 0.0;
+        self.gate_open = false;
     }
 
-    fn process_block(&mut self, frame: &mut [f32], enabled: bool, mix: f32) {
-        if !enabled {
+    fn detector_step(&mut self, dry_power: f32, open_db: f32, close_db: f32) -> f32 {
+        let attack = 1.0 - (-0.010_f32 / 0.010_f32).exp();
+        let release = 1.0 - (-0.010_f32 / 0.080_f32).exp();
+        let alpha = if dry_power > self.detector_power { attack } else { release };
+        self.detector_power += alpha * (dry_power - self.detector_power);
+        let detector_db = 10.0 * self.detector_power.max(1.0e-12).log10();
+        if !self.gate_state {
+            self.below_ms = 0;
+            if detector_db >= open_db {
+                self.gate_state = true;
+            }
+        } else if detector_db < close_db {
+            self.below_ms = self.below_ms.saturating_add(10);
+            if self.below_ms >= 250 {
+                self.gate_state = false;
+                self.below_ms = 0;
+            }
+        } else {
+            self.below_ms = 0;
+        }
+        10.0 * dry_power.max(1.0e-12).log10()
+    }
+
+    fn process_frame(&mut self, frame: &mut [f32], vp: &VoiceParams) {
+        let n = frame.len().min(RN_FRAME);
+        if n == 0 {
+            return;
+        }
+        let mut input = [0.0f32; RN_FRAME];
+        input[..n].copy_from_slice(&frame[..n]);
+        if !vp.agc_enabled {
+            self.agc_db = 0.0;
+        }
+        let open_db = vp.open_db.clamp(-70.0, -10.0);
+        let close_db = open_db - 8.0;
+        let gate_attack = 1.0 - (-(1.0_f32 / 48_000.0) / 0.005_f32).exp();
+        let gate_release = 1.0 - (-(1.0_f32 / 48_000.0) / 0.060_f32).exp();
+        let agc_down = 1.0 - (-0.010_f32 / 0.080_f32).exp();
+        let agc_up = 1.0 - (-0.010_f32 / 1.500_f32).exp();
+        let user_mix = vp.mix.clamp(0.0, 1.0);
+        if !vp.enabled {
+            self.pending = None;
+            self.has_delayed = false;
+            self.delayed_dry = [0.0; RN_FRAME];
+            self.wet_gain = 0.0;
+            self.vad = 0.0;
+            let mut dry_power = 0.0f32;
+            for i in 0..RN_FRAME {
+                dry_power += input[i] * input[i];
+            }
+            dry_power /= RN_FRAME as f32;
+            let input_db = self.detector_step(dry_power, open_db, close_db);
+            let agc_start = db_to_linear(self.agc_db);
+            if vp.agc_enabled && self.gate_state && input_db >= -50.0 {
+                let target_db = (vp.agc_target_db - input_db).clamp(-12.0, 12.0);
+                let alpha = if target_db < self.agc_db { agc_down } else { agc_up };
+                self.agc_db += alpha * (target_db - self.agc_db);
+            }
+            let agc_end = db_to_linear(self.agc_db);
+            self.gate_open = self.gate_state;
+            for i in 0..n {
+                let t = (i + 1) as f32 / RN_FRAME as f32;
+                let agc_lin = if vp.agc_enabled { agc_start + t * (agc_end - agc_start) } else { 1.0 };
+                if vp.gate_enabled {
+                    let gate_target = if self.gate_state { 1.0 } else { 0.001 };
+                    let ga = if gate_target > self.gate_gain { gate_attack } else { gate_release };
+                    self.gate_gain += ga * (gate_target - self.gate_gain);
+                } else {
+                    self.gate_gain = 1.0;
+                }
+                frame[i] = input[i] * self.gate_gain * agc_lin;
+            }
+            return;
+        }
+        if !self.has_delayed {
+            self.delayed_dry = input;
+            self.has_delayed = true;
+            for s in frame[..n].iter_mut() {
+                *s = 0.0;
+            }
             self.vad = 0.0;
             return;
         }
-        let n = frame.len().min(RN_FRAME);
-        for i in 0..n {
-            self.in_buf[i] = frame[i].clamp(-1.0, 1.0) * 32767.0;
+        let dry = self.delayed_dry;
+        self.delayed_dry = input;
+        let mut pcm = [0.0f32; RN_FRAME];
+        for i in 0..RN_FRAME {
+            pcm[i] = input[i].clamp(-1.0, 1.0) * 32768.0;
         }
-        for i in n..RN_FRAME {
-            self.in_buf[i] = 0.0;
+        let mut wet = [0.0f32; RN_FRAME];
+        let vad_now = self.state.process_frame(&mut wet, &pcm);
+        for s in wet.iter_mut() {
+            *s /= 32768.0;
         }
-        self.vad = self.state.process_frame(&mut self.out_buf, &self.in_buf);
-        let m = mix.clamp(0.0, 1.0);
-        for i in 0..n {
-            let wet = self.out_buf[i] / 32767.0;
-            let dry = self.in_buf[i] / 32767.0;
-            frame[i] = dry * (1.0 - m) + wet * m;
+        let mut dry_power = 0.0f32;
+        let mut residual_power = 0.0f32;
+        for i in 0..RN_FRAME {
+            let residual = wet[i] - dry[i];
+            dry_power += dry[i] * dry[i];
+            residual_power += residual * residual;
         }
-    }
-}
-
-struct Gate {
-    env: f32,
-    gain: f32,
-    open: bool,
-    hold: u32,
-}
-
-impl Gate {
-    fn new() -> Self {
-        Self { env: 0.0, gain: 1.0, open: false, hold: 0 }
-    }
-
-    fn process(&mut self, x: f32, enabled: bool, thr_lin: f32, atk_c: f32, rel_c: f32) -> f32 {
-        let a = x.abs();
-        let dc = if a > self.env { atk_c } else { rel_c };
-        self.env = dc * self.env + (1.0 - dc) * a;
-        if !enabled {
-            self.gain = 1.0;
-            self.open = false;
-            self.hold = 0;
-            return x;
-        }
-        if self.env >= thr_lin {
-            self.open = true;
-            self.hold = 8640;
-        } else if self.hold > 0 {
-            self.hold -= 1;
+        dry_power /= RN_FRAME as f32;
+        residual_power /= RN_FRAME as f32;
+        let input_db = self.detector_step(dry_power, open_db, close_db);
+        let rho = 1.0 - 10.0_f32.powf(-1.0 / 20.0);
+        let wet_cap = if self.gate_state {
+            (rho * (dry_power / residual_power.max(1.0e-20)).sqrt()).min(user_mix)
         } else {
-            self.open = false;
+            user_mix
+        };
+        let current = PendingFrame {
+            dry,
+            wet,
+            input_db,
+            open: self.gate_state,
+            wet_cap,
+            vad: vad_now,
+        };
+        let Some(done) = self.pending.replace(current) else {
+            for s in frame[..n].iter_mut() {
+                *s = 0.0;
+            }
+            self.vad = 0.0;
+            return;
+        };
+        let wet_start = self.wet_gain;
+        let wet_end = (self.wet_gain + 0.04).min(done.wet_cap).min(wet_cap);
+        let agc_start = db_to_linear(self.agc_db);
+        if vp.agc_enabled && done.open && done.input_db >= -50.0 {
+            let target_db = (vp.agc_target_db - done.input_db).clamp(-12.0, 12.0);
+            let alpha = if target_db < self.agc_db { agc_down } else { agc_up };
+            self.agc_db += alpha * (target_db - self.agc_db);
         }
-        let target = if self.open { 1.0 } else { 0.0 };
-        let gc = if target > self.gain { atk_c } else { rel_c };
-        self.gain = gc * self.gain + (1.0 - gc) * target;
-        x * self.gain
+        let agc_end = db_to_linear(self.agc_db);
+        self.vad = done.vad;
+        self.gate_open = done.open;
+        for i in 0..n {
+            let t = (i + 1) as f32 / RN_FRAME as f32;
+            let mix = wet_start + t * (wet_end - wet_start);
+            let agc_lin = if vp.agc_enabled { agc_start + t * (agc_end - agc_start) } else { 1.0 };
+            if vp.gate_enabled {
+                let gate_target = if done.open { 1.0 } else { 0.001 };
+                let ga = if gate_target > self.gate_gain { gate_attack } else { gate_release };
+                self.gate_gain += ga * (gate_target - self.gate_gain);
+            } else {
+                self.gate_gain = 1.0;
+            }
+            let mixed = done.dry[i] + mix * (done.wet[i] - done.dry[i]);
+            frame[i] = mixed * self.gate_gain * agc_lin;
+        }
+        self.wet_gain = wet_end;
     }
 }
 
@@ -486,45 +646,6 @@ fn time_coeff(ms: f32) -> f32 {
     (-1.0 / samples).exp()
 }
 
-struct Agc {
-    env: f32,
-    gain_db: f32,
-    hangover: usize,
-}
-
-impl Agc {
-    fn new() -> Self {
-        Self { env: 0.0, gain_db: 0.0, hangover: 0 }
-    }
-
-    fn process(&mut self, x: f32, enabled: bool, target_db: f32, vad: f32, rn_active: bool, noise_floor_lin: f32, env_atk_c: f32, env_rel_c: f32, atk_c: f32, rel_c: f32) -> f32 {
-        let a = x.abs();
-        let dc = if a > self.env { env_atk_c } else { env_rel_c };
-        self.env = dc * self.env + (1.0 - dc) * a;
-        if !enabled {
-            self.gain_db = 0.0;
-            self.hangover = 0;
-            return x;
-        }
-        let voice = if rn_active { vad > 0.35 } else { self.env > noise_floor_lin };
-        if voice {
-            self.hangover = 4800;
-        } else if self.hangover > 0 {
-            self.hangover -= 1;
-        }
-        let speech = self.hangover > 0 && (voice || self.env > noise_floor_lin * 0.5);
-        if speech {
-            let level_db = linear_to_db(self.env.max(1.0e-9));
-            let desired = (target_db - level_db).clamp(-12.0, 24.0);
-            let c = if desired > self.gain_db { atk_c } else { rel_c };
-            self.gain_db = c * self.gain_db + (1.0 - c) * desired;
-        } else {
-            self.gain_db = rel_c * self.gain_db;
-        }
-        x * db_to_linear(self.gain_db)
-    }
-}
-
 pub struct BrickwallLimiter {
     ceiling: f32,
     gain: f32,
@@ -560,10 +681,9 @@ impl BrickwallLimiter {
 
 
 pub struct Processor {
-    rn: RnDenoise,
-    eq: EqState,
-    agc: Agc,
-    gate: Gate,
+    rn: NoiseMix,
+    hp: Band,
+    eq: Equalizer,
     comp: Compressor,
     pitch: PitchShifter,
     saturation: Saturation,
@@ -575,10 +695,9 @@ pub struct Processor {
 impl Processor {
     pub fn new() -> Self {
         Self {
-            rn: RnDenoise::new(),
-            eq: EqState::new(),
-            agc: Agc::new(),
-            gate: Gate::new(),
+            rn: NoiseMix::new(),
+            hp: Band::new(),
+            eq: Equalizer::new(),
             comp: Compressor::new(),
             pitch: PitchShifter::new(),
             saturation: Saturation::new(),
@@ -599,13 +718,7 @@ impl Processor {
             }
             out_peak = in_peak;
             self.rn.reset();
-            self.rn.vad = 0.0;
-            self.gate.open = false;
-            self.gate.hold = 0;
             self.comp.gr_db = 0.0;
-            self.agc.env = 0.0;
-            self.agc.gain_db = 0.0;
-            self.agc.hangover = 0;
             self.prev_gate_open = false;
             meters.input_peak.store(in_peak.to_bits(), Ordering::Relaxed);
             meters.output_peak.store(out_peak.to_bits(), Ordering::Relaxed);
@@ -615,18 +728,26 @@ impl Processor {
             meters.gate_open.store(false, Ordering::Relaxed);
             return;
         }
-        self.eq.update(&p);
+        self.hp.update(BandKind::HighPass, p.hp_enabled, p.hp_freq, 0.0, Q_BUTTERWORTH_F32);
         let in_gain = db_to_linear(p.input_gain_db);
-        let thr_lin = db_to_linear(p.gate_threshold_db);
-        let gate_atk = time_coeff(p.gate_attack_ms);
-        let gate_rel = time_coeff(p.gate_release_ms.max(120.0));
         let comp_atk = time_coeff(p.comp_attack_ms);
         let comp_rel = time_coeff(p.comp_release_ms);
         let makeup = db_to_linear(p.comp_makeup_db);
-        let agc_env_atk = time_coeff(5.0);
-        let agc_env_rel = time_coeff(120.0);
-        let agc_atk = time_coeff(30.0);
-        let agc_rel = time_coeff(800.0);
+        let vp = VoiceParams {
+            enabled: p.noise_enabled,
+            mix: p.noise_mix,
+            gate_enabled: p.gate_enabled,
+            open_db: p.gate_threshold_db,
+            agc_enabled: p.agc_enabled,
+            agc_target_db: p.agc_target_db,
+        };
+        let targets: [EqBand; 5] = [
+            EqBand { kind: EqKind::LowShelf, frequency: f64::from(p.low_shelf_freq), gain_db: f64::from(p.low_shelf_gain_db), width: f64::from(p.low_shelf_s), enabled: p.low_shelf_enabled },
+            EqBand { kind: EqKind::Peak, frequency: f64::from(p.lowmid_freq), gain_db: f64::from(p.lowmid_gain_db), width: f64::from(p.lowmid_q), enabled: p.lowmid_enabled },
+            EqBand { kind: EqKind::Peak, frequency: f64::from(p.mid_freq), gain_db: f64::from(p.mid_gain_db), width: f64::from(p.mid_q), enabled: p.mid_enabled },
+            EqBand { kind: EqKind::Peak, frequency: f64::from(p.presence_freq), gain_db: f64::from(p.presence_gain_db), width: f64::from(p.presence_q), enabled: p.presence_enabled },
+            EqBand { kind: EqKind::HighShelf, frequency: f64::from(p.high_shelf_freq), gain_db: f64::from(p.high_shelf_gain_db), width: f64::from(p.high_shelf_s), enabled: p.high_shelf_enabled },
+        ];
         let mut chunk_in = [0.0f32; RN_FRAME];
         let mut chunk_out = [0.0f32; RN_FRAME];
         for (c_in, c_out) in input.chunks_exact(RN_FRAME).zip(output.chunks_exact_mut(RN_FRAME)) {
@@ -634,19 +755,15 @@ impl Processor {
                 in_peak = in_peak.max(c_in[i].abs());
                 chunk_in[i] = c_in[i] * in_gain;
             }
-            self.rn.process_block(&mut chunk_in, p.noise_enabled, p.noise_mix);
-            let vad_now = if p.noise_enabled { self.rn.vad } else { 0.0 };
+            self.rn.process_frame(&mut chunk_in, &vp);
+            if self.prev_gate_open && !self.rn.gate_open && p.radio_enabled && p.radio_roger {
+                self.radio.trigger_beep(true);
+            }
+            self.prev_gate_open = self.rn.gate_open;
             for i in 0..RN_FRAME {
                 let mut x = chunk_in[i];
-                x = self.eq.process_hp(x);
-                x = self.agc.process(x, p.agc_enabled, p.agc_target_db, vad_now, p.noise_enabled, thr_lin, agc_env_atk, agc_env_rel, agc_atk, agc_rel);
-                x = self.eq.process_bands(x);
-                x = self.gate.process(x, p.gate_enabled, thr_lin, gate_atk, gate_rel);
-                let now_open = self.gate.open;
-                if self.prev_gate_open && !now_open && p.radio_enabled && p.radio_roger {
-                    self.radio.trigger_beep(true);
-                }
-                self.prev_gate_open = now_open;
+                x = self.hp.filter.run(x);
+                x = self.eq.process(x, &targets);
                 x = self.pitch.process(x, p.pitch_enabled, p.pitch_semitones, p.pitch_mix);
                 x = self.saturation.process(x, p.saturation_enabled, p.saturation_drive, p.saturation_mix);
                 x = self.radio.process(x, p.radio_enabled, p.radio_drive, p.radio_mix, p.radio_noise);
@@ -670,17 +787,28 @@ impl Processor {
         meters.input_peak.store(in_peak.to_bits(), Ordering::Relaxed);
         meters.output_peak.store(out_peak.to_bits(), Ordering::Relaxed);
         meters.gain_reduction_db.store(self.comp.gr_db.to_bits(), Ordering::Relaxed);
-        meters.agc_gain_db.store(self.agc.gain_db.to_bits(), Ordering::Relaxed);
+        meters.agc_gain_db.store(self.rn.agc_db.to_bits(), Ordering::Relaxed);
         meters.noise_vad.store(self.rn.vad.to_bits(), Ordering::Relaxed);
-        meters.gate_open.store(self.gate.open, Ordering::Relaxed);
+        meters.gate_open.store(self.rn.gate_open, Ordering::Relaxed);
     }
-
 }
 
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::state::Config;
+
+    fn voice_params(enabled: bool, mix: f32) -> VoiceParams {
+        VoiceParams {
+            enabled,
+            mix,
+            gate_enabled: false,
+            open_db: -42.0,
+            agc_enabled: false,
+            agc_target_db: -18.0,
+        }
+    }
 
     #[test]
     fn limiter_never_exceeds_ceiling_and_recovers() {
@@ -703,32 +831,79 @@ mod tests {
 
     #[test]
     fn rn_dry_mix_is_frame_aligned() {
-        let mut rn = RnDenoise::new();
+        let mut rn = NoiseMix::new();
+        let vp = voice_params(true, 0.0);
         let mut out = Vec::new();
-        for f in 0..3usize {
+        for f in 0..5usize {
             let v = (f as f32) * 0.1;
             let mut frame = [v; RN_FRAME];
-            rn.process_block(&mut frame, true, 0.0);
+            rn.process_frame(&mut frame, &vp);
             out.extend_from_slice(&frame);
         }
         assert!(out[0].abs() < 1.0e-6);
         assert!(out[479].abs() < 1.0e-6);
-        assert!((out[480] - 0.1).abs() < 1.0e-4);
-        assert!((out[1439] - 0.2).abs() < 1.0e-4);
+        assert!(out[1439].abs() < 1.0e-6);
+        assert!((out[1440] - 0.1).abs() < 1.0e-4);
+        assert!((out[1919] - 0.1).abs() < 1.0e-4);
+        assert!((out[1920] - 0.2).abs() < 1.0e-4);
     }
 
     #[test]
     fn rn_wet_finite_and_disabled_passes_dry() {
-        let mut rn = RnDenoise::new();
+        let mut rn = NoiseMix::new();
+        let off = voice_params(false, 1.0);
         let mut dry = [0.25f32; RN_FRAME];
-        rn.process_block(&mut dry, false, 1.0);
+        rn.process_frame(&mut dry, &off);
         assert!(dry.iter().all(|&s| (s - 0.25).abs() < 1.0e-6));
+        let on = voice_params(true, 1.0);
         let mut wet = [0.25f32; RN_FRAME];
-        rn.process_block(&mut wet, true, 1.0);
+        for _ in 0..4 {
+            rn.process_frame(&mut wet, &on);
+            wet.copy_from_slice(&[0.25f32; RN_FRAME]);
+        }
         assert!(wet.iter().all(|s| s.is_finite()));
-        let mut rn_fresh = RnDenoise::new();
+        let mut rn_fresh = NoiseMix::new();
         let mut silence = [0.0f32; RN_FRAME];
-        rn_fresh.process_block(&mut silence, true, 1.0);
+        rn_fresh.process_frame(&mut silence, &on);
         assert!(silence.iter().all(|&s| s.abs() < 1.0e-4));
+    }
+
+    #[test]
+    fn steady_tone_has_no_level_dips() {
+        let shared = SharedParams::new(&Config::default());
+        let meters = Meters::new();
+        let mut proc = Processor::new();
+        let amplitude = 2.0_f64.sqrt() * 10.0_f64.powf(-24.0 / 20.0);
+        let mut levels: Vec<f64> = Vec::new();
+        let mut input = [0.0f32; RN_FRAME];
+        let mut output = [0.0f32; RN_FRAME];
+        for frame_index in 0..1000usize {
+            for i in 0..RN_FRAME {
+                let n = frame_index * RN_FRAME + i;
+                let phase = std::f64::consts::TAU * 200.0 * n as f64 / 48_000.0;
+                input[i] = (amplitude * phase.sin()) as f32;
+            }
+            proc.process_block(&input, &mut output, &shared, &meters);
+            let mut power = 0.0f64;
+            for &s in &output {
+                power += f64::from(s) * f64::from(s);
+            }
+            power /= RN_FRAME as f64;
+            levels.push(10.0 * power.max(1.0e-12).log10());
+        }
+        let settled = &levels[500..];
+        let lo = settled.iter().cloned().fold(f64::INFINITY, f64::min);
+        let hi = settled.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+        assert!(hi - lo < 1.0, "settled range lo={lo} hi={hi}");
+        let mean: f64 = settled.iter().sum::<f64>() / settled.len() as f64;
+        let mut re = 0.0f64;
+        let mut im = 0.0f64;
+        for (k, &level) in settled.iter().enumerate() {
+            let angle = std::f64::consts::TAU * 2.0 * k as f64 / 100.0;
+            re += (level - mean) * angle.cos();
+            im -= (level - mean) * angle.sin();
+        }
+        let modulation = 2.0 * re.hypot(im) / settled.len() as f64;
+        assert!(modulation < 0.2, "2 Hz modulation={modulation}");
     }
 }

@@ -6,9 +6,180 @@ pub const SAMPLE_RATE: u32 = 48000;
 
 fn default_agc_target_db() -> f32 { -14.0 }
 
+fn default_low_shelf_freq() -> f32 { 80.0 }
+
+fn default_low_shelf_s() -> f32 { 1.0 }
+
+fn default_high_shelf_freq() -> f32 { 10000.0 }
+
+fn default_high_shelf_s() -> f32 { 1.0 }
+
 pub fn db_to_linear(db: f32) -> f32 { 10.0f32.powf(db / 20.0) }
 
 pub fn linear_to_db(lin: f32) -> f32 { 20.0 * lin.max(1.0e-6).log10() }
+
+pub const FS: f64 = 48_000.0;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum EqKind {
+    LowShelf,
+    Peak,
+    HighShelf,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct EqBand {
+    pub kind: EqKind,
+    pub frequency: f64,
+    pub gain_db: f64,
+    pub width: f64,
+    pub enabled: bool,
+}
+
+pub const DEFAULT_BANDS: [EqBand; 5] = [
+    EqBand { kind: EqKind::LowShelf, frequency: 80.0, gain_db: 0.0, width: 1.0, enabled: true },
+    EqBand { kind: EqKind::Peak, frequency: 250.0, gain_db: 0.0, width: 1.0, enabled: true },
+    EqBand { kind: EqKind::Peak, frequency: 1000.0, gain_db: 0.0, width: 1.0, enabled: true },
+    EqBand { kind: EqKind::Peak, frequency: 3500.0, gain_db: 0.0, width: 1.0, enabled: true },
+    EqBand { kind: EqKind::HighShelf, frequency: 10000.0, gain_db: 0.0, width: 1.0, enabled: true },
+];
+
+#[derive(Clone, Copy, Debug)]
+pub struct Biquad {
+    pub b0: f64,
+    pub b1: f64,
+    pub b2: f64,
+    pub a1: f64,
+    pub a2: f64,
+}
+
+impl Biquad {
+    pub fn identity() -> Self {
+        Self { b0: 1.0, b1: 0.0, b2: 0.0, a1: 0.0, a2: 0.0 }
+    }
+
+    pub fn response(&self, frequency: f64) -> (f64, f64) {
+        let omega = std::f64::consts::TAU * frequency / FS;
+        let (s, c) = omega.sin_cos();
+        let c2 = c * c - s * s;
+        let s2 = 2.0 * s * c;
+        let br = self.b0 + self.b1 * c + self.b2 * c2;
+        let bi = -self.b1 * s - self.b2 * s2;
+        let ar = 1.0 + self.a1 * c + self.a2 * c2;
+        let ai = -self.a1 * s - self.a2 * s2;
+        let denominator = ar * ar + ai * ai;
+        (
+            (br * ar + bi * ai) / denominator,
+            (bi * ar - br * ai) / denominator,
+        )
+    }
+
+    #[allow(dead_code)]
+    pub fn response_db(&self, frequency: f64) -> f64 {
+        let (re, im) = self.response(frequency);
+        20.0 * re.hypot(im).max(1.0e-15).log10()
+    }
+}
+
+impl EqBand {
+    pub fn sanitized(mut self) -> Self {
+        let default_freq = match self.kind {
+            EqKind::LowShelf => 80.0,
+            EqKind::Peak => 1000.0,
+            EqKind::HighShelf => 10000.0,
+        };
+        self.frequency = if self.frequency.is_finite() { self.frequency.clamp(20.0, 20_000.0) } else { default_freq };
+        self.gain_db = if self.gain_db.is_finite() { self.gain_db.clamp(-18.0, 18.0) } else { 0.0 };
+        self.width = if self.width.is_finite() {
+            match self.kind {
+                EqKind::Peak => self.width.clamp(0.15, 12.0),
+                EqKind::LowShelf | EqKind::HighShelf => self.width.clamp(0.1, 1.0),
+            }
+        } else {
+            1.0
+        };
+        self
+    }
+
+    pub fn coefficients(self) -> Biquad {
+        let band = self.sanitized();
+        if !band.enabled {
+            return Biquad::identity();
+        }
+        let a = 10.0_f64.powf(band.gain_db / 40.0);
+        let omega = std::f64::consts::TAU * band.frequency / FS;
+        let (s, c) = omega.sin_cos();
+        let p = a + 1.0;
+        let m = a - 1.0;
+        let (b0, b1, b2, a0, a1, a2) = match band.kind {
+            EqKind::Peak => {
+                let alpha = s / (2.0 * band.width);
+                (
+                    1.0 + alpha * a,
+                    -2.0 * c,
+                    1.0 - alpha * a,
+                    1.0 + alpha / a,
+                    -2.0 * c,
+                    1.0 - alpha / a,
+                )
+            }
+            EqKind::LowShelf => {
+                let alpha = 0.5 * s * ((a + 1.0 / a) * (1.0 / band.width - 1.0) + 2.0).sqrt();
+                let beta = 2.0 * a.sqrt() * alpha;
+                (
+                    a * (p - m * c + beta),
+                    2.0 * a * (m - p * c),
+                    a * (p - m * c - beta),
+                    p + m * c + beta,
+                    -2.0 * (m + p * c),
+                    p + m * c - beta,
+                )
+            }
+            EqKind::HighShelf => {
+                let alpha = 0.5 * s * ((a + 1.0 / a) * (1.0 / band.width - 1.0) + 2.0).sqrt();
+                let beta = 2.0 * a.sqrt() * alpha;
+                (
+                    a * (p + m * c + beta),
+                    -2.0 * a * (m + p * c),
+                    a * (p + m * c - beta),
+                    p - m * c + beta,
+                    2.0 * (m - p * c),
+                    p - m * c - beta,
+                )
+            }
+        };
+        let inverse_a0 = 1.0 / a0;
+        Biquad {
+            b0: b0 * inverse_a0,
+            b1: b1 * inverse_a0,
+            b2: b2 * inverse_a0,
+            a1: a1 * inverse_a0,
+            a2: a2 * inverse_a0,
+        }
+    }
+}
+
+pub fn eq_coefficients(bands: &[EqBand; 5]) -> [Biquad; 5] {
+    std::array::from_fn(|i| bands[i].coefficients())
+}
+
+pub fn cascade_response(coefficients: &[Biquad; 5], frequency: f64) -> (f64, f64) {
+    let mut re = 1.0;
+    let mut im = 0.0;
+    for filter in coefficients {
+        let (hr, hi) = filter.response(frequency);
+        let next_re = re * hr - im * hi;
+        let next_im = re * hi + im * hr;
+        re = next_re;
+        im = next_im;
+    }
+    (re, im)
+}
+
+pub fn cascade_db(coefficients: &[Biquad; 5], frequency: f64) -> f64 {
+    let (re, im) = cascade_response(coefficients, frequency);
+    20.0 * re.hypot(im).max(1.0e-15).log10()
+}
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Config {
@@ -28,12 +199,36 @@ pub struct Config {
     pub agc_target_db: f32,
     pub low_shelf_enabled: bool,
     pub low_shelf_gain_db: f32,
+    #[serde(default = "default_low_shelf_freq")]
+    pub low_shelf_freq: f32,
+    #[serde(default = "default_low_shelf_s")]
+    pub low_shelf_s: f32,
     pub mid_enabled: bool,
     pub mid_freq: f32,
     pub mid_gain_db: f32,
     pub mid_q: f32,
+    #[serde(default)]
+    pub lowmid_enabled: bool,
+    #[serde(default)]
+    pub lowmid_freq: f32,
+    #[serde(default)]
+    pub lowmid_gain_db: f32,
+    #[serde(default)]
+    pub lowmid_q: f32,
+    #[serde(default)]
+    pub presence_enabled: bool,
+    #[serde(default)]
+    pub presence_freq: f32,
+    #[serde(default)]
+    pub presence_gain_db: f32,
+    #[serde(default)]
+    pub presence_q: f32,
     pub high_shelf_enabled: bool,
     pub high_shelf_gain_db: f32,
+    #[serde(default = "default_high_shelf_freq")]
+    pub high_shelf_freq: f32,
+    #[serde(default = "default_high_shelf_s")]
+    pub high_shelf_s: f32,
     pub gate_enabled: bool,
     pub gate_threshold_db: f32,
     pub gate_attack_ms: f32,
@@ -94,21 +289,33 @@ impl Default for Config {
             bypass: false,
             input_gain_db: 0.0,
             noise_enabled: true,
-            noise_mix: 0.9,
+            noise_mix: 0.65,
             hp_enabled: true,
             hp_freq: 85.0,
             agc_enabled: true,
             agc_target_db: -14.0,
             low_shelf_enabled: true,
             low_shelf_gain_db: 0.0,
+            low_shelf_freq: 80.0,
+            low_shelf_s: 1.0,
             mid_enabled: true,
-            mid_freq: 4500.0,
+            mid_freq: 1000.0,
             mid_gain_db: 2.5,
             mid_q: 1.0,
+            lowmid_enabled: false,
+            lowmid_freq: 250.0,
+            lowmid_gain_db: 0.0,
+            lowmid_q: 1.0,
+            presence_enabled: false,
+            presence_freq: 3500.0,
+            presence_gain_db: 0.0,
+            presence_q: 1.0,
             high_shelf_enabled: true,
             high_shelf_gain_db: 0.0,
+            high_shelf_freq: 10000.0,
+            high_shelf_s: 1.0,
             gate_enabled: true,
-            gate_threshold_db: -52.0,
+            gate_threshold_db: -42.0,
             gate_attack_ms: 10.0,
             gate_release_ms: 150.0,
             comp_enabled: true,
@@ -148,12 +355,22 @@ impl Config {
         self.noise_mix = clamp_f(self.noise_mix, 0.0, 1.0, 1.0);
         self.hp_freq = clamp_f(self.hp_freq, 40.0, 160.0, 80.0);
         self.agc_target_db = clamp_f(self.agc_target_db, -24.0, -6.0, -14.0);
-        self.low_shelf_gain_db = clamp_f(self.low_shelf_gain_db, -15.0, 15.0, 0.0);
-        self.mid_freq = clamp_f(self.mid_freq, 400.0, 2500.0, 1000.0);
-        self.mid_gain_db = clamp_f(self.mid_gain_db, -15.0, 15.0, 0.0);
-        self.mid_q = clamp_f(self.mid_q, 0.5, 4.0, 1.0);
-        self.high_shelf_gain_db = clamp_f(self.high_shelf_gain_db, -15.0, 15.0, 0.0);
-        self.gate_threshold_db = clamp_f(self.gate_threshold_db, -70.0, -10.0, -52.0);
+        self.low_shelf_gain_db = clamp_f(self.low_shelf_gain_db, -18.0, 18.0, 0.0);
+        self.low_shelf_freq = clamp_f(self.low_shelf_freq, 20.0, 20_000.0, 80.0);
+        self.low_shelf_s = clamp_f(self.low_shelf_s, 0.1, 1.0, 1.0);
+        self.mid_freq = clamp_f(self.mid_freq, 20.0, 20_000.0, 1000.0);
+        self.mid_gain_db = clamp_f(self.mid_gain_db, -18.0, 18.0, 0.0);
+        self.mid_q = clamp_f(self.mid_q, 0.15, 12.0, 1.0);
+        self.lowmid_freq = clamp_f(self.lowmid_freq, 20.0, 20_000.0, 250.0);
+        self.lowmid_gain_db = clamp_f(self.lowmid_gain_db, -18.0, 18.0, 0.0);
+        self.lowmid_q = clamp_f(self.lowmid_q, 0.15, 12.0, 1.0);
+        self.presence_freq = clamp_f(self.presence_freq, 20.0, 20_000.0, 3500.0);
+        self.presence_gain_db = clamp_f(self.presence_gain_db, -18.0, 18.0, 0.0);
+        self.presence_q = clamp_f(self.presence_q, 0.15, 12.0, 1.0);
+        self.high_shelf_gain_db = clamp_f(self.high_shelf_gain_db, -18.0, 18.0, 0.0);
+        self.high_shelf_freq = clamp_f(self.high_shelf_freq, 20.0, 20_000.0, 10000.0);
+        self.high_shelf_s = clamp_f(self.high_shelf_s, 0.1, 1.0, 1.0);
+        self.gate_threshold_db = clamp_f(self.gate_threshold_db, -70.0, -10.0, -42.0);
         self.gate_attack_ms = clamp_f(self.gate_attack_ms, 0.1, 100.0, 10.0);
         self.gate_release_ms = clamp_f(self.gate_release_ms, 10.0, 1000.0, 150.0);
         self.comp_threshold_db = clamp_f(self.comp_threshold_db, -36.0, 0.0, -18.0);
@@ -174,6 +391,42 @@ impl Config {
         self.output_gain_db = clamp_f(self.output_gain_db, -30.0, 12.0, 0.0);
         self.monitor_gain_db = clamp_f(self.monitor_gain_db, -30.0, 12.0, 0.0);
         self
+    }
+}
+
+impl Config {
+    pub fn eq_bands(&self) -> [EqBand; 5] {
+        [
+            EqBand { kind: EqKind::LowShelf, frequency: f64::from(self.low_shelf_freq), gain_db: f64::from(self.low_shelf_gain_db), width: f64::from(self.low_shelf_s), enabled: self.low_shelf_enabled },
+            EqBand { kind: EqKind::Peak, frequency: f64::from(self.lowmid_freq), gain_db: f64::from(self.lowmid_gain_db), width: f64::from(self.lowmid_q), enabled: self.lowmid_enabled },
+            EqBand { kind: EqKind::Peak, frequency: f64::from(self.mid_freq), gain_db: f64::from(self.mid_gain_db), width: f64::from(self.mid_q), enabled: self.mid_enabled },
+            EqBand { kind: EqKind::Peak, frequency: f64::from(self.presence_freq), gain_db: f64::from(self.presence_gain_db), width: f64::from(self.presence_q), enabled: self.presence_enabled },
+            EqBand { kind: EqKind::HighShelf, frequency: f64::from(self.high_shelf_freq), gain_db: f64::from(self.high_shelf_gain_db), width: f64::from(self.high_shelf_s), enabled: self.high_shelf_enabled },
+        ]
+    }
+
+    pub fn apply_eq_bands(&mut self, bands: &[EqBand; 5]) {
+        let b: [EqBand; 5] = std::array::from_fn(|i| bands[i].sanitized());
+        self.low_shelf_freq = b[0].frequency as f32;
+        self.low_shelf_gain_db = b[0].gain_db as f32;
+        self.low_shelf_s = b[0].width as f32;
+        self.low_shelf_enabled = b[0].enabled;
+        self.lowmid_freq = b[1].frequency as f32;
+        self.lowmid_gain_db = b[1].gain_db as f32;
+        self.lowmid_q = b[1].width as f32;
+        self.lowmid_enabled = b[1].enabled;
+        self.mid_freq = b[2].frequency as f32;
+        self.mid_gain_db = b[2].gain_db as f32;
+        self.mid_q = b[2].width as f32;
+        self.mid_enabled = b[2].enabled;
+        self.presence_freq = b[3].frequency as f32;
+        self.presence_gain_db = b[3].gain_db as f32;
+        self.presence_q = b[3].width as f32;
+        self.presence_enabled = b[3].enabled;
+        self.high_shelf_freq = b[4].frequency as f32;
+        self.high_shelf_gain_db = b[4].gain_db as f32;
+        self.high_shelf_s = b[4].width as f32;
+        self.high_shelf_enabled = b[4].enabled;
     }
 }
 
@@ -291,8 +544,8 @@ macro_rules! dsp_shared {
 }
 
 dsp_shared! {
-    bools: [bypass, noise_enabled, hp_enabled, low_shelf_enabled, mid_enabled, high_shelf_enabled, gate_enabled, comp_enabled, agc_enabled, pitch_enabled, saturation_enabled, radio_enabled, radio_noise, radio_roger, reverb_enabled],
-    floats: [input_gain_db, noise_mix, hp_freq, low_shelf_gain_db, mid_freq, mid_gain_db, mid_q, high_shelf_gain_db, gate_threshold_db, gate_attack_ms, gate_release_ms, comp_threshold_db, comp_ratio, comp_attack_ms, comp_release_ms, comp_makeup_db, agc_target_db, pitch_semitones, pitch_mix, saturation_drive, saturation_mix, radio_drive, radio_mix, reverb_room_size, reverb_damping, reverb_mix],
+    bools: [bypass, noise_enabled, hp_enabled, low_shelf_enabled, mid_enabled, high_shelf_enabled, gate_enabled, comp_enabled, agc_enabled, pitch_enabled, saturation_enabled, radio_enabled, radio_noise, radio_roger, reverb_enabled, lowmid_enabled, presence_enabled],
+    floats: [input_gain_db, noise_mix, hp_freq, low_shelf_gain_db, low_shelf_freq, low_shelf_s, mid_freq, mid_gain_db, mid_q, high_shelf_gain_db, high_shelf_freq, high_shelf_s, gate_threshold_db, comp_threshold_db, comp_ratio, comp_attack_ms, comp_release_ms, comp_makeup_db, agc_target_db, pitch_semitones, pitch_mix, saturation_drive, saturation_mix, radio_drive, radio_mix, reverb_room_size, reverb_damping, reverb_mix, lowmid_freq, lowmid_gain_db, lowmid_q, presence_freq, presence_gain_db, presence_q],
     extra_bools: [monitor_enabled, voice_muted],
     extra_floats: [output_gain_db, monitor_gain_db]
 }
@@ -379,18 +632,27 @@ pub fn save_user_presets(presets: &[UserPreset]) -> std::io::Result<()> {
 
 pub fn factory_presets() -> Vec<(&'static str, Config)> {
     let mut far_mic = Config::default();
-    far_mic.noise_mix = 0.9; far_mic.hp_freq = 85.0;
+    far_mic.noise_mix = 0.65; far_mic.hp_freq = 85.0;
     far_mic.agc_enabled = true; far_mic.agc_target_db = -14.0;
     far_mic.mid_freq = 4500.0; far_mic.mid_gain_db = 2.5;
     far_mic.comp_threshold_db = -18.0; far_mic.comp_ratio = 3.0;
     far_mic.comp_attack_ms = 10.0; far_mic.comp_release_ms = 150.0;
     far_mic.comp_makeup_db = 0.0;
     let mut discord = Config::default();
-    discord.noise_mix = 0.85; discord.hp_freq = 80.0;
+    discord.noise_mix = 0.60; discord.hp_freq = 80.0;
     discord.agc_enabled = false; discord.mid_freq = 1000.0;
     discord.mid_gain_db = 0.0; discord.comp_ratio = 2.5;
+    let mut laptop = Config::default();
+    laptop.noise_mix = 0.55; laptop.input_gain_db = 18.0;
+    laptop.agc_enabled = true; laptop.agc_target_db = -14.0;
+    laptop.hp_enabled = true; laptop.hp_freq = 100.0;
+    laptop.gate_enabled = true; laptop.gate_threshold_db = -48.0;
+    laptop.gate_attack_ms = 10.0; laptop.gate_release_ms = 180.0;
+    laptop.comp_enabled = true; laptop.comp_threshold_db = -20.0;
+    laptop.comp_ratio = 3.0; laptop.comp_attack_ms = 10.0; laptop.comp_release_ms = 180.0;
+    laptop.comp_makeup_db = 3.0;
     let mut announcer = Config::default();
-    announcer.noise_mix = 0.8; announcer.hp_freq = 75.0;
+    announcer.noise_mix = 0.60; announcer.hp_freq = 75.0;
     announcer.agc_enabled = false; announcer.low_shelf_gain_db = 3.5;
     announcer.mid_freq = 3200.0; announcer.mid_gain_db = 3.0;
     announcer.high_shelf_gain_db = 2.0; announcer.saturation_enabled = true;
@@ -399,7 +661,7 @@ pub fn factory_presets() -> Vec<(&'static str, Config)> {
     announcer.comp_attack_ms = 8.0; announcer.comp_release_ms = 180.0;
     announcer.comp_makeup_db = 3.0;
     let mut whisper = Config::default();
-    whisper.input_gain_db = 12.0; whisper.noise_mix = 0.95;
+    whisper.input_gain_db = 12.0; whisper.noise_mix = 0.70;
     whisper.hp_freq = 80.0; whisper.agc_enabled = true;
     whisper.agc_target_db = -12.0; whisper.mid_freq = 1000.0;
     whisper.mid_gain_db = 0.0; whisper.gate_threshold_db = -58.0;
@@ -407,14 +669,14 @@ pub fn factory_presets() -> Vec<(&'static str, Config)> {
     whisper.comp_attack_ms = 10.0; whisper.comp_release_ms = 200.0;
     whisper.comp_makeup_db = 0.0;
     let mut gaming = Config::default();
-    gaming.noise_mix = 0.85; gaming.hp_freq = 80.0;
+    gaming.noise_mix = 0.65; gaming.hp_freq = 80.0;
     gaming.agc_enabled = true; gaming.agc_target_db = -15.0;
     gaming.mid_freq = 1000.0; gaming.mid_gain_db = 0.0;
     gaming.comp_threshold_db = -16.0; gaming.comp_ratio = 8.0;
     gaming.comp_attack_ms = 2.0; gaming.comp_release_ms = 120.0;
     gaming.comp_makeup_db = 2.0;
     let mut baritone = Config::default();
-    baritone.noise_mix = 0.85; baritone.hp_freq = 70.0;
+    baritone.noise_mix = 0.65; baritone.hp_freq = 70.0;
     baritone.agc_enabled = false; baritone.pitch_enabled = true;
     baritone.pitch_semitones = -1.8; baritone.pitch_mix = 0.45;
     baritone.low_shelf_gain_db = 4.5; baritone.mid_freq = 1000.0;
@@ -424,7 +686,7 @@ pub fn factory_presets() -> Vec<(&'static str, Config)> {
     baritone.comp_attack_ms = 8.0; baritone.comp_release_ms = 180.0;
     baritone.comp_makeup_db = 2.0;
     let mut radio_tac = Config::default();
-    radio_tac.noise_mix = 0.85; radio_tac.hp_freq = 100.0;
+    radio_tac.noise_mix = 0.60; radio_tac.hp_freq = 100.0;
     radio_tac.agc_enabled = false; radio_tac.mid_freq = 1000.0;
     radio_tac.mid_gain_db = 0.0; radio_tac.gate_threshold_db = -48.0;
     radio_tac.gate_attack_ms = 5.0; radio_tac.gate_release_ms = 200.0;
@@ -434,7 +696,7 @@ pub fn factory_presets() -> Vec<(&'static str, Config)> {
     radio_tac.comp_ratio = 6.0; radio_tac.comp_attack_ms = 3.0;
     radio_tac.comp_release_ms = 120.0; radio_tac.comp_makeup_db = 6.0;
     let mut megaphone = Config::default();
-    megaphone.noise_mix = 0.85; megaphone.hp_freq = 160.0;
+    megaphone.noise_mix = 0.60; megaphone.hp_freq = 160.0;
     megaphone.agc_enabled = false; megaphone.mid_freq = 1000.0;
     megaphone.mid_gain_db = 0.0; megaphone.radio_enabled = true;
     megaphone.radio_drive = 0.4; megaphone.radio_mix = 1.0;
@@ -443,7 +705,7 @@ pub fn factory_presets() -> Vec<(&'static str, Config)> {
     megaphone.comp_attack_ms = 5.0; megaphone.comp_release_ms = 150.0;
     megaphone.comp_makeup_db = 3.0;
     let mut demon = Config::default();
-    demon.noise_mix = 0.9; demon.hp_freq = 70.0;
+    demon.noise_mix = 0.65; demon.hp_freq = 70.0;
     demon.agc_enabled = false; demon.pitch_enabled = true;
     demon.pitch_semitones = -5.0; demon.pitch_mix = 1.0;
     demon.low_shelf_gain_db = 3.0; demon.mid_freq = 1000.0;
@@ -455,7 +717,7 @@ pub fn factory_presets() -> Vec<(&'static str, Config)> {
     demon.comp_ratio = 4.0; demon.comp_attack_ms = 10.0;
     demon.comp_release_ms = 150.0; demon.comp_makeup_db = 2.0;
     let mut helium = Config::default();
-    helium.noise_mix = 0.9; helium.hp_freq = 90.0;
+    helium.noise_mix = 0.65; helium.hp_freq = 90.0;
     helium.agc_enabled = false; helium.pitch_enabled = true;
     helium.pitch_semitones = 5.5; helium.pitch_mix = 1.0;
     helium.low_shelf_gain_db = 0.0; helium.mid_freq = 1000.0;
@@ -466,6 +728,7 @@ pub fn factory_presets() -> Vec<(&'static str, Config)> {
     let mut presets = vec![
         ("Дальний микрофон (Auto)", far_mic),
         ("Чистый Discord", discord),
+        ("Ноутбук", laptop),
         ("Студийный диктор", announcer),
         ("Ночной шёпот", whisper),
         ("Без перегрузов (Гейминг)", gaming),
@@ -492,4 +755,94 @@ pub fn factory_presets() -> Vec<(&'static str, Config)> {
         }
     }
     presets
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn assert_db(actual: f64, expected: f64) {
+        assert!((actual - expected).abs() < 1.0e-6, "actual={actual}, expected={expected}");
+    }
+
+    #[test]
+    fn flat_equalizer_is_unity() {
+        let coefficients = eq_coefficients(&DEFAULT_BANDS);
+        for i in 0..=1000 {
+            let t = i as f64 / 1000.0;
+            let frequency = 20.0 * 1000.0_f64.powf(t);
+            assert_db(cascade_db(&coefficients, frequency), 0.0);
+        }
+    }
+
+    #[test]
+    fn peak_has_requested_center_gain() {
+        let mut band = DEFAULT_BANDS[2];
+        band.frequency = 1000.0;
+        band.gain_db = 12.0;
+        band.width = 2.0;
+        let filter = band.coefficients();
+        assert_db(filter.response_db(1000.0), 12.0);
+    }
+
+    #[test]
+    fn low_shelf_has_correct_limits() {
+        let mut band = DEFAULT_BANDS[0];
+        band.gain_db = 12.0;
+        let filter = band.coefficients();
+        assert_db(filter.response_db(0.0), 12.0);
+        assert_db(filter.response_db(band.frequency), 6.0);
+        assert_db(filter.response_db(FS * 0.5), 0.0);
+    }
+
+    #[test]
+    fn high_shelf_has_correct_limits() {
+        let mut band = DEFAULT_BANDS[4];
+        band.gain_db = -12.0;
+        let filter = band.coefficients();
+        assert_db(filter.response_db(0.0), 0.0);
+        assert_db(filter.response_db(band.frequency), -6.0);
+        assert_db(filter.response_db(FS * 0.5), -12.0);
+    }
+
+    #[test]
+    fn disabled_band_is_identity_and_sanitized_clamps() {
+        let mut band = DEFAULT_BANDS[2];
+        band.gain_db = 12.0;
+        band.enabled = false;
+        let filter = band.coefficients();
+        assert_db(filter.response_db(band.frequency), 0.0);
+        let clamped = EqBand { kind: EqKind::Peak, frequency: 99_999.0, gain_db: 40.0, width: 30.0, enabled: true }.sanitized();
+        assert!((clamped.frequency - 20_000.0).abs() < 1.0e-9);
+        assert!((clamped.gain_db - 18.0).abs() < 1.0e-9);
+        assert!((clamped.width - 12.0).abs() < 1.0e-9);
+        let shelf = EqBand { kind: EqKind::LowShelf, frequency: 5.0, gain_db: -40.0, width: 3.0, enabled: true }.sanitized();
+        assert!((shelf.frequency - 20.0).abs() < 1.0e-9);
+        assert!((shelf.gain_db + 18.0).abs() < 1.0e-9);
+        assert!((shelf.width - 1.0).abs() < 1.0e-9);
+    }
+
+    #[test]
+    fn eq_bands_roundtrip_through_config() {
+        let mut cfg = Config::default();
+        let mut bands = DEFAULT_BANDS;
+        bands[0].frequency = 120.0;
+        bands[0].gain_db = -6.0;
+        bands[0].width = 0.5;
+        bands[2].frequency = 800.0;
+        bands[2].gain_db = 6.0;
+        bands[2].width = 2.5;
+        bands[4].frequency = 9000.0;
+        bands[4].gain_db = 3.0;
+        bands[4].width = 0.7;
+        bands[4].enabled = false;
+        cfg.apply_eq_bands(&bands);
+        let back = cfg.eq_bands();
+        for i in 0..5 {
+            assert!((back[i].frequency - bands[i].frequency).abs() < 1.0e-3);
+            assert!((back[i].gain_db - bands[i].gain_db).abs() < 1.0e-3);
+            assert!((back[i].width - bands[i].width).abs() < 1.0e-3);
+            assert_eq!(back[i].enabled, bands[i].enabled);
+        }
+    }
 }
