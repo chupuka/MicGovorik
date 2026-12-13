@@ -2,7 +2,7 @@ use crate::audio::{enumerate_devices, pick_vbcable_input, AudioEngine};
 use crate::soundpad::{HotkeyTarget, PadControl, PadStatus, PlayMode, PAD_COUNT};
 use crate::state::{
     autostart_in_tray_enabled, cascade_db, config_path, eq_coefficients, factory_presets, linear_to_db, load_config, load_user_presets,
-    save_config, save_user_presets, set_autostart_in_tray, spawn_config_saver, Config, Meters, MicProfile, SharedParams, UserPreset,
+    save_config, save_user_presets, set_autostart_in_tray, spawn_config_saver, Config, Meters, MicProfile, PresetCategory, SharedParams, UserPreset,
 };
 use crate::tray::{TrayAction, TrayController};
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -82,13 +82,17 @@ pub struct VoiceApp {
     wave_out: Vec<f32>,
     dirty: bool,
     last_save: Instant,
-    factory: Vec<(&'static str, Config)>,
+    factory: Vec<(&'static str, Config, PresetCategory)>,
     user_presets: Vec<UserPreset>,
     preset_name: String,
     preset_message: String,
     preset_msg_at: Instant,
     preset_add_open: bool,
     preset_sel: Option<(bool, usize)>,
+    preset_tab: PresetCategory,
+    preset_capture: Option<String>,
+    preset_ctx: Option<(bool, usize)>,
+    preset_ctx_pos: egui::Pos2,
     fft: FftAnalyzer,
     fft_in: FftAnalyzer,
     tray: Option<TrayController>,
@@ -1224,6 +1228,7 @@ impl VoiceApp {
         let meters = Arc::new(Meters::new());
         let mut engine = AudioEngine::new(shared.clone(), meters.clone());
         let soundpad = PadControl::new(cc.egui_ctx.clone());
+        let _ = soundpad.register_preset_hotkeys(&config.preset_hotkeys);
         engine.set_pad_control(soundpad.clone());
         let mut status_message = match engine.start(config.input_device.as_deref(), config.output_device.as_deref(), config.monitor_device.as_deref()) {
             Ok(s) => s,
@@ -1276,6 +1281,10 @@ impl VoiceApp {
             preset_msg_at: Instant::now(),
             preset_add_open: false,
             preset_sel: None,
+            preset_tab: PresetCategory::Voice,
+            preset_capture: None,
+            preset_ctx: None,
+            preset_ctx_pos: egui::Pos2::ZERO,
             fft: FftAnalyzer::new(),
             fft_in: FftAnalyzer::new(),
             tray,
@@ -1414,7 +1423,7 @@ impl VoiceApp {
     fn active_preset_name(&self) -> Option<String> {
         if let Some((is_factory, idx)) = self.preset_sel {
             let found = if is_factory {
-                self.factory.get(idx).map(|(n, c)| (*n, c))
+                self.factory.get(idx).map(|(n, c, _)| (*n, c))
             } else {
                 self.user_presets.get(idx).map(|p| (p.name.as_str(), &p.config))
             };
@@ -1424,7 +1433,7 @@ impl VoiceApp {
                 }
             }
         }
-        for (name, cfg) in &self.factory {
+        for (name, cfg, _) in &self.factory {
             if self.preset_match(cfg) {
                 return Some((*name).to_string());
             }
@@ -1438,6 +1447,64 @@ impl VoiceApp {
     }
 
 
+    fn find_preset_by_name(&self, name: &str) -> Option<(String, bool, usize, Config, PresetCategory)> {
+        for (i, (n, cfg, cat)) in self.factory.iter().enumerate() {
+            if *n == name {
+                return Some((String::from(*n), true, i, cfg.clone(), *cat));
+            }
+        }
+        for (i, p) in self.user_presets.iter().enumerate() {
+            if p.name == name {
+                return Some((p.name.clone(), false, i, p.config.clone(), p.category));
+            }
+        }
+        None
+    }
+
+    fn preset_category_of(&self, is_factory: bool, idx: usize) -> Option<PresetCategory> {
+        if is_factory {
+            self.factory.get(idx).map(|(_, _, cat)| *cat)
+        } else {
+            self.user_presets.get(idx).map(|p| p.category)
+        }
+    }
+
+    fn sync_preset_hotkeys(&mut self) {
+        if let Err(e) = self.soundpad.register_preset_hotkeys(&self.config.preset_hotkeys) {
+            self.preset_message = e;
+            self.preset_msg_at = Instant::now();
+        }
+    }
+
+    fn apply_default_voice_preset(&mut self) {
+        let base_name = self.config.default_voice_preset.clone().unwrap_or_else(|| String::from("Ровный"));
+        let found = self.find_preset_by_name(&base_name).or_else(|| self.find_preset_by_name("Ровный"));
+        if let Some((name, is_factory, idx, cfg, _category)) = found {
+            self.apply_preset(&cfg, &name);
+            self.preset_sel = Some((is_factory, idx));
+        }
+    }
+
+    fn activate_preset(&mut self, is_factory: bool, idx: usize, cfg: &Config, name: &str, category: PresetCategory) {
+        let is_active = self.preset_sel == Some((is_factory, idx)) || self.preset_match(cfg);
+        if category == PresetCategory::Fun && is_active {
+            self.apply_default_voice_preset();
+            return;
+        }
+        self.apply_preset(cfg, name);
+        self.preset_sel = Some((is_factory, idx));
+        if category == PresetCategory::Voice {
+            self.config.default_voice_preset = Some(name.to_string());
+            self.touch();
+        }
+    }
+
+    fn activate_preset_by_name(&mut self, name: &str) {
+        if let Some((preset_name, is_factory, idx, cfg, category)) = self.find_preset_by_name(name) {
+            self.activate_preset(is_factory, idx, &cfg, &preset_name, category);
+        }
+    }
+
     fn apply_preset(&mut self, cfg: &Config, name: &str) {
         let input_device = self.config.input_device.take();
         let output_device = self.config.output_device.take();
@@ -1447,6 +1514,8 @@ impl VoiceApp {
         let saved_window_pos = self.config.window_pos;
         let saved_rack_open = self.config.rack_open;
         let saved_start_in_tray = self.config.start_in_tray;
+        let saved_default_voice = self.config.default_voice_preset.clone();
+        let saved_preset_hotkeys = self.config.preset_hotkeys.clone();
         self.config = cfg.clone().sanitized();
         self.config.input_device = input_device;
         self.config.output_device = output_device;
@@ -1456,6 +1525,8 @@ impl VoiceApp {
         self.config.window_pos = saved_window_pos;
         self.config.rack_open = saved_rack_open;
         self.config.start_in_tray = saved_start_in_tray;
+        self.config.default_voice_preset = saved_default_voice;
+        self.config.preset_hotkeys = saved_preset_hotkeys;
         if mic_profile.calibrated && mic_profile.lock_to_presets {
             self.config.input_gain_db = mic_profile.input_gain_db.clamp(-24.0, 36.0);
             self.config.gate_threshold_db = mic_profile.gate_open_db.clamp(-70.0, -10.0);
@@ -1485,12 +1556,15 @@ impl VoiceApp {
         cfg.window_pos = None;
         cfg.rack_open = false;
         cfg.start_in_tray = false;
+        cfg.preset_hotkeys.clear();
+        cfg.default_voice_preset = None;
         let mut message = format!("\u{041F}\u{0440}\u{0435}\u{0441}\u{0435}\u{0442} \u{0441}\u{043E}\u{0445}\u{0440}\u{0430}\u{043D}\u{0451}\u{043D}: {name}");
         if let Some(existing) = self.user_presets.iter_mut().find(|p| p.name == name) {
             existing.config = cfg;
+            existing.category = self.preset_tab;
             message = format!("\u{041F}\u{0440}\u{0435}\u{0441}\u{0435}\u{0442} \u{043E}\u{0431}\u{043D}\u{043E}\u{0432}\u{043B}\u{0451}\u{043D}: {name}");
         } else {
-            self.user_presets.push(UserPreset { name: name.clone(), config: cfg });
+            self.user_presets.push(UserPreset { name: name.clone(), config: cfg, category: self.preset_tab });
         }
         let _ = save_user_presets(&self.user_presets);
         self.preset_message = message;
@@ -1990,8 +2064,32 @@ impl VoiceApp {
         draw_silk_spectrum(hero_body.painter(), hero_body.max_rect(), &self.fft.levels, &self.fft_in.levels, dim, self.gr_display_db, 1.0);
         ui.add_space(12.0);
         {
-            let (lrect, _lrect_resp) = ui.allocate_exact_size(egui::vec2(rect.width(), 14.0), egui::Sense::hover());
+            let (lrect, _lrect_resp) = ui.allocate_exact_size(egui::vec2(rect.width(), 24.0), egui::Sense::hover());
             ui.painter().with_clip_rect(lrect).text(lrect.left_center(), egui::Align2::LEFT_CENTER, "ПРЕСЕТЫ", egui::FontId::proportional(10.5), C_MUTED);
+            let tab_w = 58.0;
+            let tab_x = lrect.left() + 56.0;
+            for (tab, tab_name) in [(PresetCategory::Voice, "Голос"), (PresetCategory::Fun, "Рофл")] {
+                let tab_offset = if tab == PresetCategory::Voice { 0.0 } else { tab_w + 6.0 };
+                let trect = egui::Rect::from_min_size(egui::pos2(tab_x + tab_offset, lrect.top() + 1.0), egui::vec2(tab_w, 22.0));
+                let tresp = ui.interact(trect, ui.scope_id().with(("preset_tab", tab_name)), egui::Sense::click());
+                let tp = ui.painter();
+                let is_on = self.preset_tab == tab;
+                let tab_fill = if is_on {
+                    rgba(94, 158, 255, 46)
+                } else if tresp.hovered() {
+                    rgba(255, 255, 255, 28)
+                } else {
+                    rgba(255, 255, 255, 14)
+                };
+                tp.rect_filled(trect, 7.0, tab_fill);
+                if is_on {
+                    tp.rect_stroke(trect, 7.0, egui::Stroke::new(1.0, egui::Color32::from_rgb(94, 158, 255)), egui::StrokeKind::Inside);
+                }
+                tp.text(trect.center(), egui::Align2::CENTER_CENTER, tab_name, egui::FontId::proportional(11.0), if is_on { egui::Color32::from_rgb(168, 203, 255) } else { C_WHITE });
+                if tresp.clicked() {
+                    self.preset_tab = tab;
+                }
+            }
             let fresh = !self.preset_message.is_empty() && self.preset_msg_at.elapsed() < Duration::from_secs(6);
             if fresh {
                 ui.painter().with_clip_rect(lrect).text(lrect.right_center(), egui::Align2::RIGHT_CENTER, truncate_chars(&self.preset_message, 34), egui::FontId::proportional(10.5), C_MUTED);
@@ -2005,20 +2103,47 @@ impl VoiceApp {
         ui.add_space(6.0);
         let mut pending_f: Option<usize> = None;
         let mut pending_u: Option<usize> = None;
+        let mut pending_ctx: Option<(bool, usize, egui::Pos2)> = None;
         let mut plus_clicked = false;
         let mut plus_rect: Option<egui::Rect> = None;
         {
-            let shorts = ["Дальний", "Discord", "Ноутбук", "Диктор", "Шёпот", "Гейминг", "Баритон", "Рация", "Мегафон", "Демон", "Гелий"];
+            let active_fun = match self.preset_sel {
+                Some((f, i)) => self.preset_category_of(f, i) == Some(PresetCategory::Fun),
+                None => match self.active_preset_name() {
+                    Some(n) => self.find_preset_by_name(&n).map(|(_, _, _, _, c)| c) == Some(PresetCategory::Fun),
+                    None => false,
+                },
+            };
             let mut items: Vec<(std::borrow::Cow<'static, str>, bool, usize, f32, bool)> = Vec::new();
-            for (i, (name, cfg)) in self.factory.iter().enumerate() {
-                let label = shorts.get(i).map(|s| std::borrow::Cow::Borrowed(*s)).unwrap_or_else(|| std::borrow::Cow::Owned(truncate_chars(name, 14)));
+            for (i, (name, cfg, cat)) in self.factory.iter().enumerate() {
+                if *cat != self.preset_tab {
+                    continue;
+                }
+                let mut label = truncate_chars(name, 14);
+                if let Some(hk) = self.config.preset_hotkeys.get(*name) {
+                    let key_name = hk.rsplit('+').next().unwrap_or(hk).to_uppercase();
+                    label = format!("{label} · {key_name}");
+                }
+                if *cat == PresetCategory::Voice && active_fun && self.config.default_voice_preset.as_deref() == Some(*name) {
+                    label = format!("{label} •");
+                }
                 let cw = ((label.chars().count() as f32) * 6.4 + 14.0).clamp(44.0, 150.0);
-                items.push((label, true, i, cw, self.preset_sel == Some((true, i)) || (self.preset_sel.is_none() && self.preset_match(cfg))));
+                items.push((std::borrow::Cow::Owned(label), true, i, cw, self.preset_sel == Some((true, i)) || (self.preset_sel.is_none() && self.preset_match(cfg))));
             }
             for (i, p) in self.user_presets.iter().enumerate() {
-                let label: std::borrow::Cow<'static, str> = std::borrow::Cow::Owned(truncate_chars(&p.name, 16));
+                if p.category != self.preset_tab {
+                    continue;
+                }
+                let mut label = truncate_chars(&p.name, 16);
+                if let Some(hk) = self.config.preset_hotkeys.get(&p.name) {
+                    let key_name = hk.rsplit('+').next().unwrap_or(hk).to_uppercase();
+                    label = format!("{label} · {key_name}");
+                }
+                if p.category == PresetCategory::Voice && active_fun && self.config.default_voice_preset.as_deref() == Some(p.name.as_str()) {
+                    label = format!("{label} •");
+                }
                 let cw = ((label.chars().count() as f32) * 6.4 + 14.0).clamp(44.0, 150.0);
-                items.push((label, false, i, cw, self.preset_sel == Some((false, i)) || (self.preset_sel.is_none() && self.preset_match(&p.config))));
+                items.push((std::borrow::Cow::Owned(label), false, i, cw, self.preset_sel == Some((false, i)) || (self.preset_sel.is_none() && self.preset_match(&p.config))));
             }
             ui.spacing_mut().button_padding.x = 7.0;
             ui.horizontal_wrapped(|ui| {
@@ -2047,6 +2172,9 @@ impl VoiceApp {
                             pending_u = Some(*idx);
                         }
                     }
+                    if cresp.secondary_clicked() {
+                        pending_ctx = Some((*is_factory, *idx, egui::pos2(crect.left(), crect.bottom() + 4.0)));
+                    }
                 }
                 let (prect, presp) = ui.allocate_exact_size(egui::vec2(38.0, 26.0), egui::Sense::click());
                 let pp = ui.painter();
@@ -2060,19 +2188,94 @@ impl VoiceApp {
             });
         }
         if let Some(i) = pending_f {
-            if let Some((name, cfg)) = self.factory.get(i).cloned() {
-                self.apply_preset(&cfg, name);
-                self.preset_sel = Some((true, i));
+            if let Some((name, cfg, cat)) = self.factory.get(i).cloned() {
+                self.activate_preset(true, i, &cfg, name, cat);
             }
         }
         if let Some(i) = pending_u {
             if let Some(p) = self.user_presets.get(i).cloned() {
-                self.apply_preset(&p.config, &p.name.clone());
-                self.preset_sel = Some((false, i));
+                self.activate_preset(false, i, &p.config, &p.name.clone(), p.category);
             }
+        }
+        if let Some((ctx_factory, ctx_idx, ctx_pos)) = pending_ctx {
+            self.preset_ctx = Some((ctx_factory, ctx_idx));
+            self.preset_ctx_pos = ctx_pos;
         }
         if plus_clicked {
             self.preset_add_open = !self.preset_add_open;
+        }
+        if let Some((ctx_factory, ctx_idx)) = self.preset_ctx {
+            let ctx_info = if ctx_factory {
+                self.factory.get(ctx_idx).map(|(n, _, c)| (String::from(*n), *c))
+            } else {
+                self.user_presets.get(ctx_idx).map(|p| (p.name.clone(), p.category))
+            };
+            if let Some((ctx_name, ctx_cat)) = ctx_info {
+                if ui.ctx().input(|i| i.key_pressed(egui::Key::Escape)) && self.preset_capture.is_none() {
+                    self.preset_ctx = None;
+                } else {
+                    let mut assign_req = false;
+                    let mut clear_req = false;
+                    let mut base_req = false;
+                    let mut close_req = false;
+                    let capturing = self.preset_capture.as_deref() == Some(ctx_name.as_str());
+                    egui::Area::new(egui::Id::NULL.with("preset_ctx_menu"))
+                        .order(egui::Order::Foreground)
+                        .fixed_pos(self.preset_ctx_pos)
+                        .show(ui.ctx(), |ui| {
+                            egui::Frame::new()
+                                .fill(rgba(24, 24, 28, 250))
+                                .stroke(egui::Stroke::new(1.0, rgba(255, 255, 255, 20)))
+                                .corner_radius(12.0)
+                                .inner_margin(egui::Margin::same(10))
+                                .show(ui, |ui| {
+                                    ui.set_width(196.0);
+                                    ui.label(egui::RichText::new(&ctx_name).size(12.0).strong().color(C_WHITE));
+                                    ui.add_space(8.0);
+                                    if capturing {
+                                        ui.label(egui::RichText::new("Нажмите комбинацию (Esc — отмена)…").size(11.0).color(C_AMBER));
+                                    } else {
+                                        if glass_btn(ui, "Назначить хоткей", egui::vec2(196.0, 26.0), 0, true).clicked() {
+                                            assign_req = true;
+                                        }
+                                        ui.add_space(6.0);
+                                        if glass_btn(ui, "Сбросить хоткей", egui::vec2(196.0, 26.0), 0, true).clicked() {
+                                            clear_req = true;
+                                        }
+                                        if ctx_cat == PresetCategory::Voice {
+                                            ui.add_space(6.0);
+                                            if glass_btn(ui, "Сделать базовым", egui::vec2(196.0, 26.0), 0, true).clicked() {
+                                                base_req = true;
+                                            }
+                                        }
+                                    }
+                                    ui.add_space(8.0);
+                                    if glass_btn(ui, "Закрыть", egui::vec2(196.0, 26.0), 0, true).clicked() {
+                                        close_req = true;
+                                    }
+                                });
+                        });
+                    if assign_req {
+                        self.preset_capture = Some(ctx_name.clone());
+                    }
+                    if clear_req {
+                        self.config.preset_hotkeys.remove(&ctx_name);
+                        self.sync_preset_hotkeys();
+                        self.touch();
+                        self.preset_ctx = None;
+                    }
+                    if base_req {
+                        self.config.default_voice_preset = Some(ctx_name.clone());
+                        self.touch();
+                        self.preset_ctx = None;
+                    }
+                    if close_req {
+                        self.preset_ctx = None;
+                    }
+                }
+            } else {
+                self.preset_ctx = None;
+            }
         }
         if self.preset_add_open {
             if let Some(anchor) = plus_rect {
@@ -3164,6 +3367,39 @@ impl VoiceApp {
         }
     }
 
+    fn capture_combo(ctx: &egui::Context) -> (Option<String>, bool) {
+        ctx.input(|i| {
+            let mut found: Option<String> = None;
+            let mut cancel = false;
+            for event in &i.events {
+                if let egui::Event::Key { key, pressed, repeat, modifiers, .. } = event {
+                    if *pressed && !*repeat {
+                        if *key == egui::Key::Escape {
+                            cancel = true;
+                        } else {
+                            let mut parts: Vec<String> = Vec::new();
+                            if modifiers.ctrl {
+                                parts.push(String::from("ctrl"));
+                            }
+                            if modifiers.alt {
+                                parts.push(String::from("alt"));
+                            }
+                            if modifiers.shift {
+                                parts.push(String::from("shift"));
+                            }
+                            if modifiers.command {
+                                parts.push(String::from("super"));
+                            }
+                            parts.push(format!("{key:?}").to_lowercase());
+                            found = Some(parts.join("+"));
+                        }
+                    }
+                }
+            }
+            (found, cancel)
+        })
+    }
+
     fn select_sp_pad(&mut self, index: usize) {
         self.sp_selected = index;
         let snap = self.soundpad.pad_snapshot(index);
@@ -3174,36 +3410,7 @@ impl VoiceApp {
 
     fn soundpad_input(&mut self, ctx: &egui::Context) {
         if self.sp_capture.is_some() {
-            let captured = ctx.input(|i| {
-                let mut found: Option<String> = None;
-                let mut cancel = false;
-                for event in &i.events {
-                    if let egui::Event::Key { key, pressed, repeat, modifiers, .. } = event {
-                        if *pressed && !*repeat {
-                            if *key == egui::Key::Escape {
-                                cancel = true;
-                            } else {
-                                let mut parts: Vec<String> = Vec::new();
-                                if modifiers.ctrl {
-                                    parts.push(String::from("ctrl"));
-                                }
-                                if modifiers.alt {
-                                    parts.push(String::from("alt"));
-                                }
-                                if modifiers.shift {
-                                    parts.push(String::from("shift"));
-                                }
-                                if modifiers.command {
-                                    parts.push(String::from("super"));
-                                }
-                                parts.push(format!("{key:?}").to_lowercase());
-                                found = Some(parts.join("+"));
-                            }
-                        }
-                    }
-                }
-                (found, cancel)
-            });
+            let captured = Self::capture_combo(ctx);
             if captured.1 {
                 self.sp_capture = None;
             } else if let Some(text) = captured.0 {
@@ -3212,6 +3419,21 @@ impl VoiceApp {
                         Ok(()) => self.sp_message.clear(),
                         Err(e) => self.sp_message = e,
                     }
+                }
+            }
+        }
+        if self.preset_capture.is_some() {
+            let captured = Self::capture_combo(ctx);
+            if captured.1 {
+                self.preset_capture = None;
+            } else if let Some(text) = captured.0 {
+                if let Some(name) = self.preset_capture.take() {
+                    self.config.preset_hotkeys.retain(|n, t| n == &name || t != &text);
+                    let canonical = crate::soundpad::normalize_hotkey(&text).unwrap_or(text);
+                    self.config.preset_hotkeys.insert(name, canonical);
+                    self.sync_preset_hotkeys();
+                    self.touch();
+                    self.preset_ctx = None;
                 }
             }
         }
@@ -3297,6 +3519,9 @@ impl eframe::App for VoiceApp {
         }
         self.track_window_pos(ctx);
         self.soundpad.poll();
+        for preset_name in self.soundpad.drain_preset_hotkey_events() {
+            self.activate_preset_by_name(&preset_name);
+        }
         self.update_featured();
         if self.tray_hidden || ctx.input(|i| i.viewport().visible()) == Some(false) {
             return;
@@ -3366,7 +3591,7 @@ impl eframe::App for VoiceApp {
                     self.last_change = Instant::now();
                     if let Some((is_factory, idx)) = self.preset_sel {
                         let valid = if is_factory {
-                            self.factory.get(idx).map(|(_, c)| self.preset_match(c)).unwrap_or(false)
+                            self.factory.get(idx).map(|(_, c, _)| self.preset_match(c)).unwrap_or(false)
                         } else {
                             self.user_presets.get(idx).map(|p| self.preset_match(&p.config)).unwrap_or(false)
                         };

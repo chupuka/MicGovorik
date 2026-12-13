@@ -24,6 +24,7 @@ const RESULT_CAP: usize = 32;
 const HOTKEY_EVENT_CAP: usize = 64;
 const PENDING_RT_CAP: usize = 256;
 const STOP_TARGET: u8 = 16;
+const PRESET_CODE_BASE: u8 = 100;
 const PALETTE: [[u8; 3]; 16] = [
     [248, 113, 113], [251, 146, 60], [251, 191, 36], [74, 222, 128],
     [45, 212, 191], [56, 189, 248], [96, 165, 250], [167, 139, 250],
@@ -136,6 +137,10 @@ fn in_managed_dir(path: &Path) -> bool {
 
 fn truncate_chars(text: &str, max_chars: usize) -> String {
     text.chars().take(max_chars).collect()
+}
+
+pub fn normalize_hotkey(text: &str) -> Option<String> {
+    normalize_hotkey_text(text)
 }
 
 fn normalize_hotkey_text(raw: &str) -> Option<String> {
@@ -846,6 +851,8 @@ pub struct PadControl {
     hotkey_ids: Arc<Mutex<HashMap<u32, u8>>>,
     hotkey_pressed: Arc<Mutex<HashMap<u32, bool>>>,
     hotkey_tx: mpsc::SyncSender<u8>,
+    preset_hotkey_names: Mutex<HashMap<u8, String>>,
+    preset_events: Mutex<Vec<String>>,
 }
 
 static HOTKEY_HANDLER_INSTALLED: AtomicBool = AtomicBool::new(false);
@@ -932,6 +939,8 @@ impl PadControl {
             hotkey_ids: hotkey_ids.clone(),
             hotkey_pressed: hotkey_pressed.clone(),
             hotkey_tx,
+            preset_hotkey_names: Mutex::new(HashMap::new()),
+            preset_events: Mutex::new(Vec::new()),
         });
         {
             let cfg = control.inner.lock().unwrap().config.clone();
@@ -1046,6 +1055,42 @@ impl PadControl {
         self.hotkey_ids.lock().unwrap().insert(parsed.id, code);
         self.inner.lock().unwrap().registered.insert(code, parsed);
         Ok(())
+    }
+
+    pub fn register_preset_hotkeys(&self, binds: &std::collections::BTreeMap<String, String>) -> Result<(), String> {
+        for text in binds.values() {
+            text.parse::<HotKey>().map_err(|_| format!("Некорректная комбинация клавиш: {text}"))?;
+        }
+        let old_codes: Vec<u8> = self.preset_hotkey_names.lock().unwrap().keys().copied().collect();
+        for code in old_codes {
+            self.unregister_code(code);
+        }
+        self.preset_hotkey_names.lock().unwrap().clear();
+        let mut first_error: Option<String> = None;
+        for (idx, (name, text)) in binds.iter().enumerate() {
+            if idx > 150 {
+                break;
+            }
+            let code = PRESET_CODE_BASE + idx as u8;
+            match self.register_one(code, text) {
+                Ok(()) => {
+                    self.preset_hotkey_names.lock().unwrap().insert(code, name.clone());
+                }
+                Err(e) => {
+                    if first_error.is_none() {
+                        first_error = Some(e);
+                    }
+                }
+            }
+        }
+        match first_error {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    }
+
+    pub fn drain_preset_hotkey_events(&self) -> Vec<String> {
+        std::mem::take(&mut *self.preset_events.lock().unwrap())
     }
 
     fn unregister_code(&self, code: u8) {
@@ -1667,7 +1712,12 @@ impl PadControl {
                         let _ = self.play(pad);
                     }
                     Some(HotkeyTarget::StopAll) => self.stop_all(),
-                    None => {}
+                    None => {
+                        let preset_name = self.preset_hotkey_names.lock().unwrap().get(&code).cloned();
+                        if let Some(preset_name) = preset_name {
+                            self.preset_events.lock().unwrap().push(preset_name);
+                        }
+                    }
                 }
             }
         }

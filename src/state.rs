@@ -6,6 +6,8 @@ pub const SAMPLE_RATE: u32 = 48000;
 
 fn default_agc_target_db() -> f32 { -14.0 }
 
+fn default_voice_preset_name() -> Option<String> { Some(String::from("Ровный")) }
+
 fn default_low_shelf_freq() -> f32 { 80.0 }
 
 fn default_low_shelf_s() -> f32 { 1.0 }
@@ -181,6 +183,13 @@ pub fn cascade_db(coefficients: &[Biquad; 5], frequency: f64) -> f64 {
     20.0 * re.hypot(im).max(1.0e-15).log10()
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum PresetCategory {
+    #[default]
+    Voice,
+    Fun,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct MicProfile {
@@ -313,6 +322,10 @@ pub struct Config {
     pub rack_open: bool,
     #[serde(default)]
     pub start_in_tray: bool,
+    #[serde(default = "default_voice_preset_name")]
+    pub default_voice_preset: Option<String>,
+    #[serde(default)]
+    pub preset_hotkeys: std::collections::BTreeMap<String, String>,
 }
 
 impl Default for Config {
@@ -383,6 +396,8 @@ impl Default for Config {
             window_pos: None,
             rack_open: false,
             start_in_tray: false,
+            default_voice_preset: default_voice_preset_name(),
+            preset_hotkeys: std::collections::BTreeMap::new(),
         }
     }
 }
@@ -439,6 +454,10 @@ impl Config {
             if !p[0].is_finite() || !p[1].is_finite() {
                 self.window_pos = None;
             }
+        }
+        self.preset_hotkeys.retain(|name, text| !name.trim().is_empty() && !text.trim().is_empty());
+        if self.default_voice_preset.as_deref().map(|n| n.trim().is_empty()).unwrap_or(false) {
+            self.default_voice_preset = None;
         }
         self
     }
@@ -756,6 +775,8 @@ impl Meters {
 pub struct UserPreset {
     pub name: String,
     pub config: Config,
+    #[serde(default)]
+    pub category: PresetCategory,
 }
 
 pub fn load_user_presets() -> Vec<UserPreset> {
@@ -775,115 +796,114 @@ pub fn save_user_presets(presets: &[UserPreset]) -> std::io::Result<()> {
     std::fs::write(&path, text)
 }
 
-pub fn factory_presets() -> Vec<(&'static str, Config)> {
-    let mut far_mic = Config::default();
-    far_mic.noise_mix = 0.65; far_mic.hp_freq = 85.0;
-    far_mic.agc_enabled = true; far_mic.agc_target_db = -14.0;
-    far_mic.mid_freq = 4500.0; far_mic.mid_gain_db = 2.5;
-    far_mic.comp_threshold_db = -18.0; far_mic.comp_ratio = 3.0;
-    far_mic.comp_attack_ms = 10.0; far_mic.comp_release_ms = 150.0;
-    far_mic.comp_makeup_db = 0.0;
-    let mut discord = Config::default();
-    discord.noise_mix = 0.60; discord.hp_freq = 80.0;
-    discord.agc_enabled = false; discord.mid_freq = 1000.0;
-    discord.mid_gain_db = 0.0; discord.comp_ratio = 2.5;
-    let mut laptop = Config::default();
-    laptop.noise_mix = 0.55; laptop.input_gain_db = 18.0;
-    laptop.agc_enabled = true; laptop.agc_target_db = -14.0;
-    laptop.hp_enabled = true; laptop.hp_freq = 100.0;
-    laptop.gate_enabled = true; laptop.gate_threshold_db = -48.0;
-    laptop.gate_attack_ms = 10.0; laptop.gate_release_ms = 180.0;
-    laptop.comp_enabled = true; laptop.comp_threshold_db = -20.0;
-    laptop.comp_ratio = 3.0; laptop.comp_attack_ms = 10.0; laptop.comp_release_ms = 180.0;
-    laptop.comp_makeup_db = 3.0;
-    let mut announcer = Config::default();
-    announcer.noise_mix = 0.60; announcer.hp_freq = 75.0;
-    announcer.agc_enabled = false; announcer.low_shelf_gain_db = 3.5;
-    announcer.mid_freq = 3200.0; announcer.mid_gain_db = 3.0;
-    announcer.high_shelf_gain_db = 2.0; announcer.saturation_enabled = true;
-    announcer.saturation_drive = 0.2; announcer.saturation_mix = 0.25;
-    announcer.comp_threshold_db = -18.0; announcer.comp_ratio = 4.0;
-    announcer.comp_attack_ms = 8.0; announcer.comp_release_ms = 180.0;
-    announcer.comp_makeup_db = 3.0;
-    let mut whisper = Config::default();
-    whisper.input_gain_db = 12.0; whisper.noise_mix = 0.70;
-    whisper.hp_freq = 80.0; whisper.agc_enabled = true;
-    whisper.agc_target_db = -12.0; whisper.mid_freq = 1000.0;
-    whisper.mid_gain_db = 0.0; whisper.gate_threshold_db = -58.0;
-    whisper.comp_threshold_db = -22.0; whisper.comp_ratio = 5.0;
-    whisper.comp_attack_ms = 10.0; whisper.comp_release_ms = 200.0;
-    whisper.comp_makeup_db = 0.0;
-    let mut gaming = Config::default();
-    gaming.noise_mix = 0.65; gaming.hp_freq = 80.0;
-    gaming.agc_enabled = true; gaming.agc_target_db = -15.0;
-    gaming.mid_freq = 1000.0; gaming.mid_gain_db = 0.0;
-    gaming.comp_threshold_db = -16.0; gaming.comp_ratio = 8.0;
-    gaming.comp_attack_ms = 2.0; gaming.comp_release_ms = 120.0;
-    gaming.comp_makeup_db = 2.0;
-    let mut baritone = Config::default();
-    baritone.noise_mix = 0.65; baritone.hp_freq = 70.0;
-    baritone.agc_enabled = false; baritone.pitch_enabled = true;
-    baritone.pitch_semitones = -1.8; baritone.pitch_mix = 0.45;
-    baritone.low_shelf_gain_db = 4.5; baritone.mid_freq = 1000.0;
-    baritone.mid_gain_db = 0.0; baritone.saturation_enabled = true;
-    baritone.saturation_drive = 0.3; baritone.saturation_mix = 0.5;
-    baritone.comp_threshold_db = -18.0; baritone.comp_ratio = 4.0;
-    baritone.comp_attack_ms = 8.0; baritone.comp_release_ms = 180.0;
-    baritone.comp_makeup_db = 2.0;
-    let mut radio_tac = Config::default();
-    radio_tac.noise_mix = 0.60; radio_tac.hp_freq = 100.0;
-    radio_tac.agc_enabled = false; radio_tac.mid_freq = 1000.0;
-    radio_tac.mid_gain_db = 0.0; radio_tac.gate_threshold_db = -48.0;
-    radio_tac.gate_attack_ms = 5.0; radio_tac.gate_release_ms = 200.0;
-    radio_tac.radio_enabled = true; radio_tac.radio_drive = 0.65;
-    radio_tac.radio_mix = 0.9; radio_tac.radio_noise = true;
-    radio_tac.radio_roger = true; radio_tac.comp_threshold_db = -14.0;
-    radio_tac.comp_ratio = 6.0; radio_tac.comp_attack_ms = 3.0;
-    radio_tac.comp_release_ms = 120.0; radio_tac.comp_makeup_db = 6.0;
-    let mut megaphone = Config::default();
-    megaphone.noise_mix = 0.60; megaphone.hp_freq = 160.0;
-    megaphone.agc_enabled = false; megaphone.mid_freq = 1000.0;
-    megaphone.mid_gain_db = 0.0; megaphone.radio_enabled = true;
-    megaphone.radio_drive = 0.4; megaphone.radio_mix = 1.0;
-    megaphone.radio_noise = false; megaphone.radio_roger = false;
-    megaphone.comp_threshold_db = -16.0; megaphone.comp_ratio = 5.0;
-    megaphone.comp_attack_ms = 5.0; megaphone.comp_release_ms = 150.0;
-    megaphone.comp_makeup_db = 3.0;
+pub fn factory_presets() -> Vec<(&'static str, Config, PresetCategory)> {
+    let mut rovny = Config::default();
+    rovny.mid_gain_db = 0.0;
+    rovny.lowmid_enabled = false;
+    rovny.presence_enabled = false;
+    rovny.comp_ratio = 2.0;
+    let mut dictor = Config::default();
+    dictor.low_shelf_gain_db = 3.0;
+    dictor.lowmid_enabled = true; dictor.lowmid_freq = 250.0; dictor.lowmid_gain_db = -2.0;
+    dictor.mid_gain_db = 0.0;
+    dictor.presence_enabled = true; dictor.presence_freq = 3500.0; dictor.presence_gain_db = 2.5;
+    dictor.high_shelf_gain_db = 1.5;
+    dictor.comp_ratio = 3.5; dictor.comp_makeup_db = 2.0;
+    dictor.comp_attack_ms = 8.0; dictor.comp_release_ms = 180.0;
+    let mut teply = Config::default();
+    teply.low_shelf_gain_db = 2.5;
+    teply.lowmid_enabled = true; teply.lowmid_freq = 250.0; teply.lowmid_gain_db = 2.0;
+    teply.mid_gain_db = 0.0;
+    teply.presence_enabled = true; teply.presence_freq = 3500.0; teply.presence_gain_db = 0.5;
+    teply.high_shelf_gain_db = -1.5;
+    teply.comp_ratio = 2.5; teply.comp_makeup_db = 1.0;
+    let mut chetky = Config::default();
+    chetky.low_shelf_gain_db = -1.0;
+    chetky.lowmid_enabled = true; chetky.lowmid_freq = 250.0; chetky.lowmid_gain_db = -3.0;
+    chetky.mid_gain_db = 0.5;
+    chetky.presence_enabled = true; chetky.presence_freq = 3500.0; chetky.presence_gain_db = 4.0;
+    chetky.high_shelf_gain_db = 2.0;
+    chetky.comp_ratio = 4.0; chetky.comp_makeup_db = 2.0;
+    chetky.comp_attack_ms = 8.0; chetky.comp_release_ms = 150.0;
+    let mut nochnoy = Config::default();
+    nochnoy.low_shelf_gain_db = 1.5;
+    nochnoy.lowmid_enabled = true; nochnoy.lowmid_freq = 250.0; nochnoy.lowmid_gain_db = -1.5;
+    nochnoy.mid_gain_db = 0.0;
+    nochnoy.presence_enabled = true; nochnoy.presence_freq = 3500.0; nochnoy.presence_gain_db = 2.0;
+    nochnoy.comp_threshold_db = -20.0; nochnoy.comp_ratio = 4.5;
+    nochnoy.comp_attack_ms = 5.0; nochnoy.comp_release_ms = 200.0; nochnoy.comp_makeup_db = 2.0;
+    nochnoy.agc_enabled = true; nochnoy.agc_target_db = -12.0;
+    nochnoy.gate_threshold_db = -54.0;
+    let mut radiya = Config::default();
+    radiya.hp_freq = 100.0;
+    radiya.low_shelf_gain_db = -4.0;
+    radiya.lowmid_enabled = true; radiya.lowmid_freq = 250.0; radiya.lowmid_gain_db = 2.0;
+    radiya.mid_gain_db = 3.0;
+    radiya.presence_enabled = true; radiya.presence_freq = 3500.0; radiya.presence_gain_db = -2.0;
+    radiya.high_shelf_gain_db = -8.0;
+    radiya.saturation_enabled = true; radiya.saturation_drive = 0.3; radiya.saturation_mix = 0.4;
+    radiya.radio_enabled = true; radiya.radio_drive = 0.65; radiya.radio_mix = 0.9;
+    radiya.radio_noise = true; radiya.radio_roger = true;
+    radiya.comp_threshold_db = -14.0; radiya.comp_ratio = 6.0;
+    radiya.comp_attack_ms = 3.0; radiya.comp_release_ms = 120.0; radiya.comp_makeup_db = 6.0;
+    radiya.agc_enabled = false;
+    let mut megafon = Config::default();
+    megafon.hp_freq = 120.0;
+    megafon.low_shelf_gain_db = -10.0;
+    megafon.lowmid_enabled = false;
+    megafon.mid_gain_db = 6.5;
+    megafon.presence_enabled = true; megafon.presence_freq = 3500.0; megafon.presence_gain_db = 3.5;
+    megafon.high_shelf_gain_db = -8.0;
+    megafon.saturation_enabled = true; megafon.saturation_drive = 0.55; megafon.saturation_mix = 0.8;
+    megafon.comp_threshold_db = -14.0; megafon.comp_ratio = 8.0;
+    megafon.comp_attack_ms = 3.0; megafon.comp_release_ms = 120.0; megafon.comp_makeup_db = 8.0;
+    megafon.agc_enabled = false;
     let mut demon = Config::default();
-    demon.noise_mix = 0.65; demon.hp_freq = 70.0;
-    demon.agc_enabled = false; demon.pitch_enabled = true;
-    demon.pitch_semitones = -5.0; demon.pitch_mix = 1.0;
-    demon.low_shelf_gain_db = 3.0; demon.mid_freq = 1000.0;
-    demon.mid_gain_db = 0.0; demon.high_shelf_gain_db = -4.0;
-    demon.saturation_enabled = true; demon.saturation_drive = 0.45;
-    demon.saturation_mix = 0.7; demon.reverb_enabled = true;
-    demon.reverb_room_size = 0.55; demon.reverb_damping = 0.6;
-    demon.reverb_mix = 0.25; demon.comp_threshold_db = -18.0;
-    demon.comp_ratio = 4.0; demon.comp_attack_ms = 10.0;
-    demon.comp_release_ms = 150.0; demon.comp_makeup_db = 2.0;
-    let mut helium = Config::default();
-    helium.noise_mix = 0.65; helium.hp_freq = 90.0;
-    helium.agc_enabled = false; helium.pitch_enabled = true;
-    helium.pitch_semitones = 5.5; helium.pitch_mix = 1.0;
-    helium.low_shelf_gain_db = 0.0; helium.mid_freq = 1000.0;
-    helium.mid_gain_db = 0.0; helium.high_shelf_gain_db = 4.0;
-    helium.comp_threshold_db = -20.0; helium.comp_ratio = 2.5;
-    helium.comp_attack_ms = 10.0; helium.comp_release_ms = 150.0;
-    helium.comp_makeup_db = 2.0;
+    demon.pitch_enabled = true; demon.pitch_semitones = -5.0; demon.pitch_mix = 1.0;
+    demon.low_shelf_gain_db = 4.0;
+    demon.lowmid_enabled = false;
+    demon.mid_gain_db = 0.0;
+    demon.presence_enabled = true; demon.presence_freq = 3500.0; demon.presence_gain_db = 3.0;
+    demon.saturation_enabled = true; demon.saturation_drive = 0.45; demon.saturation_mix = 0.65;
+    demon.reverb_enabled = true; demon.reverb_room_size = 0.55; demon.reverb_damping = 0.6; demon.reverb_mix = 0.22;
+    demon.comp_ratio = 4.0; demon.comp_makeup_db = 2.0;
+    let mut geliy = Config::default();
+    geliy.pitch_enabled = true; geliy.pitch_semitones = 6.0; geliy.pitch_mix = 1.0;
+    geliy.lowmid_enabled = false;
+    geliy.mid_gain_db = 0.0;
+    geliy.presence_enabled = true; geliy.presence_freq = 3500.0; geliy.presence_gain_db = 1.5;
+    geliy.high_shelf_gain_db = -2.0;
+    geliy.comp_threshold_db = -20.0; geliy.comp_ratio = 2.5; geliy.comp_makeup_db = 2.0;
+    let mut stadion = Config::default();
+    stadion.lowmid_enabled = false;
+    stadion.mid_gain_db = 0.0;
+    stadion.presence_enabled = true; stadion.presence_freq = 3500.0; stadion.presence_gain_db = 2.0;
+    stadion.reverb_enabled = true; stadion.reverb_room_size = 0.7; stadion.reverb_damping = 0.5; stadion.reverb_mix = 0.38;
+    stadion.comp_ratio = 3.0; stadion.comp_makeup_db = 2.0;
+    let mut peregruz = Config::default();
+    peregruz.low_shelf_gain_db = -2.0;
+    peregruz.lowmid_enabled = false;
+    peregruz.mid_gain_db = 1.0;
+    peregruz.presence_enabled = true; peregruz.presence_freq = 3500.0; peregruz.presence_gain_db = 2.0;
+    peregruz.high_shelf_gain_db = -2.0;
+    peregruz.saturation_enabled = true; peregruz.saturation_drive = 0.85; peregruz.saturation_mix = 0.9;
+    peregruz.comp_threshold_db = -12.0; peregruz.comp_ratio = 10.0;
+    peregruz.comp_attack_ms = 2.0; peregruz.comp_release_ms = 100.0; peregruz.comp_makeup_db = 10.0;
+    peregruz.agc_enabled = false;
     let mut presets = vec![
-        ("Дальний микрофон (Auto)", far_mic),
-        ("Чистый Discord", discord),
-        ("Ноутбук", laptop),
-        ("Студийный диктор", announcer),
-        ("Ночной шёпот", whisper),
-        ("Без перегрузов (Гейминг)", gaming),
-        ("Радиоведущий / Баритон", baritone),
-        ("Тактическая рация", radio_tac),
-        ("Мегафон / Телефон", megaphone),
-        ("Демон / Босс", demon),
-        ("Гелий / Высокий голос", helium),
+        ("Ровный", rovny, PresetCategory::Voice),
+        ("Диктор", dictor, PresetCategory::Voice),
+        ("Тёплый", teply, PresetCategory::Voice),
+        ("Чёткий", chetky, PresetCategory::Voice),
+        ("Ночной", nochnoy, PresetCategory::Voice),
+        ("Рация", radiya, PresetCategory::Fun),
+        ("Мегафон", megafon, PresetCategory::Fun),
+        ("Демон", demon, PresetCategory::Fun),
+        ("Гелий", geliy, PresetCategory::Fun),
+        ("Стадион", stadion, PresetCategory::Fun),
+        ("Перегруз", peregruz, PresetCategory::Fun),
     ];
-    for (_, cfg) in &mut presets {
+    for (_, cfg, _) in &mut presets {
         if !cfg.pitch_enabled {
             cfg.pitch_semitones = 0.0; cfg.pitch_mix = 0.0;
         }
@@ -901,7 +921,6 @@ pub fn factory_presets() -> Vec<(&'static str, Config)> {
     }
     presets
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
