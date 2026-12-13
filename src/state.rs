@@ -307,6 +307,12 @@ pub struct Config {
     pub voice_muted: bool,
     #[serde(default)]
     pub mic_profile: MicProfile,
+    #[serde(default)]
+    pub window_pos: Option<[f32; 2]>,
+    #[serde(default)]
+    pub rack_open: bool,
+    #[serde(default)]
+    pub start_in_tray: bool,
 }
 
 impl Default for Config {
@@ -374,6 +380,9 @@ impl Default for Config {
             monitor_gain_db: 0.0,
             voice_muted: false,
             mic_profile: MicProfile::default(),
+            window_pos: None,
+            rack_open: false,
+            start_in_tray: false,
         }
     }
 }
@@ -426,6 +435,11 @@ impl Config {
         self.mic_profile.gate_close_db = clamp_f(self.mic_profile.gate_close_db, -76.0, -10.0, -48.0);
         self.mic_profile.rnnoise_mix = clamp_f(self.mic_profile.rnnoise_mix, 0.0, 1.0, 0.65);
         self.mic_profile.high_pass_hz = clamp_f(self.mic_profile.high_pass_hz, 20.0, 500.0, 100.0);
+        if let Some(p) = self.window_pos {
+            if !p[0].is_finite() || !p[1].is_finite() {
+                self.window_pos = None;
+            }
+        }
         self
     }
 }
@@ -515,6 +529,51 @@ pub fn save_config(config: &Config) -> std::io::Result<()> {
         return Err(e);
     }
     Ok(())
+}
+
+fn wide_null(text: &str) -> Vec<u16> {
+    text.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+pub fn autostart_in_tray_enabled() -> bool {
+    unsafe {
+        use windows_sys::Win32::System::Registry::*;
+        let subkey = wide_null("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
+        let name = wide_null("MicGovorik");
+        let mut hkey: HKEY = std::ptr::null_mut();
+        if RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_QUERY_VALUE, &mut hkey) != 0 {
+            return false;
+        }
+        let mut typ: u32 = 0;
+        let mut size: u32 = 0;
+        let rc = RegQueryValueExW(hkey, name.as_ptr(), std::ptr::null_mut(), &mut typ, std::ptr::null_mut(), &mut size);
+        let exists = rc == 0 && size > 0;
+        RegCloseKey(hkey);
+        exists
+    }
+}
+
+pub fn set_autostart_in_tray(enabled: bool) -> bool {
+    unsafe {
+        use windows_sys::Win32::System::Registry::*;
+        let subkey = wide_null("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
+        let name = wide_null("MicGovorik");
+        let mut hkey: HKEY = std::ptr::null_mut();
+        if RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_SET_VALUE | KEY_QUERY_VALUE, &mut hkey) != 0 {
+            return false;
+        }
+        let ok = if enabled {
+            let exe = std::env::current_exe().unwrap_or_default();
+            let value = format!("\"{}\" --tray", exe.display());
+            let wide_value = wide_null(&value);
+            let data = std::slice::from_raw_parts(wide_value.as_ptr() as *const u8, wide_value.len() * 2);
+            RegSetValueExW(hkey, name.as_ptr(), 0, REG_SZ, data.as_ptr(), data.len() as u32) == 0
+        } else {
+            RegDeleteValueW(hkey, name.as_ptr()) == 0
+        };
+        RegCloseKey(hkey);
+        ok
+    }
 }
 
 pub fn spawn_config_saver() -> std::sync::mpsc::Sender<Config> {

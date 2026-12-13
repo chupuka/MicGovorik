@@ -1,11 +1,11 @@
 use crate::audio::{enumerate_devices, pick_vbcable_input, AudioEngine};
 use crate::soundpad::{HotkeyTarget, PadControl, PadStatus, PlayMode, PAD_COUNT};
 use crate::state::{
-    cascade_db, config_path, eq_coefficients, factory_presets, linear_to_db, load_config, load_user_presets, save_config,
-    save_user_presets, spawn_config_saver, Config, Meters, MicProfile, SharedParams, UserPreset,
+    autostart_in_tray_enabled, cascade_db, config_path, eq_coefficients, factory_presets, linear_to_db, load_config, load_user_presets,
+    save_config, save_user_presets, set_autostart_in_tray, spawn_config_saver, Config, Meters, MicProfile, SharedParams, UserPreset,
 };
 use crate::tray::{TrayAction, TrayController};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -136,6 +136,12 @@ pub struct VoiceApp {
     last_poll: Option<Instant>,
     sp_featured: Option<usize>,
     sp_prev_active: [bool; PAD_COUNT],
+    tray_command: Arc<AtomicU8>,
+    exit_deadline: Option<Instant>,
+    last_window_pos: Option<[f32; 2]>,
+    window_pos_at: Option<Instant>,
+    autostart_tray: bool,
+    sp_pad_rects: [Option<egui::Rect>; PAD_COUNT],
 }
 
 const FFT_SIZE: usize = 2048;
@@ -1228,8 +1234,9 @@ impl VoiceApp {
         }
         let factory = factory_presets();
         let user_presets = load_user_presets();
-        let tray_names: Vec<String> = factory.iter().map(|(n, _)| (*n).to_string()).collect();
-        let tray = TrayController::new(&tray_names);
+        crate::tray::capture_main_hwnd();
+        let tray_command = Arc::new(AtomicU8::new(0));
+        let tray = TrayController::new(cc.egui_ctx.clone(), tray_command.clone());
         let snap0 = soundpad.pad_snapshot(0);
         let sp_name0 = snap0.name.clone();
         let sp_icon0 = snap0.icon.clone();
@@ -1238,6 +1245,10 @@ impl VoiceApp {
         let bg_texture = make_bg_texture(&cc.egui_ctx);
         let grain_texture = make_grain_texture(&cc.egui_ctx);
         let probe_auto = std::env::args().any(|a| a == "--probe");
+        let start_hidden = std::env::args().any(|a| a == "--tray") || config.start_in_tray;
+        let rack_open0 = config.rack_open;
+        let window_pos0 = config.window_pos;
+        let autostart_tray0 = autostart_in_tray_enabled();
         let save_tx = spawn_config_saver();
         Self {
             config,
@@ -1268,7 +1279,8 @@ impl VoiceApp {
             fft: FftAnalyzer::new(),
             fft_in: FftAnalyzer::new(),
             tray,
-            tray_hidden: false,
+            tray_command,
+            tray_hidden: start_hidden,
             exit_requested: false,
             last_tray_mode: 0,
             last_tray_bypass: false,
@@ -1280,7 +1292,7 @@ impl VoiceApp {
             grain_texture: Some(grain_texture),
             aurora_warm: 0.0,
             aurora_phase: 0.0,
-            rack_open: false,
+            rack_open: rack_open0,
             sp_ctx_pad: None,
             sp_ctx_pos: egui::Pos2::ZERO,
             calib_prev_status: 0,
@@ -1312,6 +1324,11 @@ impl VoiceApp {
             last_poll: None,
             sp_featured: None,
             sp_prev_active: [false; PAD_COUNT],
+            exit_deadline: None,
+            last_window_pos: window_pos0,
+            window_pos_at: None,
+            autostart_tray: autostart_tray0,
+            sp_pad_rects: [None; PAD_COUNT],
         }
     }
 
@@ -1427,12 +1444,18 @@ impl VoiceApp {
         let monitor_device = self.config.monitor_device.take();
         let monitor_enabled = self.config.monitor_enabled;
         let mic_profile = self.config.mic_profile.clone();
+        let saved_window_pos = self.config.window_pos;
+        let saved_rack_open = self.config.rack_open;
+        let saved_start_in_tray = self.config.start_in_tray;
         self.config = cfg.clone().sanitized();
         self.config.input_device = input_device;
         self.config.output_device = output_device;
         self.config.monitor_device = monitor_device;
         self.config.monitor_enabled = monitor_enabled;
         self.config.mic_profile = mic_profile.clone();
+        self.config.window_pos = saved_window_pos;
+        self.config.rack_open = saved_rack_open;
+        self.config.start_in_tray = saved_start_in_tray;
         if mic_profile.calibrated && mic_profile.lock_to_presets {
             self.config.input_gain_db = mic_profile.input_gain_db.clamp(-24.0, 36.0);
             self.config.gate_threshold_db = mic_profile.gate_open_db.clamp(-70.0, -10.0);
@@ -1459,6 +1482,9 @@ impl VoiceApp {
         cfg.monitor_device = None;
         cfg.monitor_enabled = false;
         cfg.mic_profile = MicProfile::default();
+        cfg.window_pos = None;
+        cfg.rack_open = false;
+        cfg.start_in_tray = false;
         let mut message = format!("\u{041F}\u{0440}\u{0435}\u{0441}\u{0435}\u{0442} \u{0441}\u{043E}\u{0445}\u{0440}\u{0430}\u{043D}\u{0451}\u{043D}: {name}");
         if let Some(existing) = self.user_presets.iter_mut().find(|p| p.name == name) {
             existing.config = cfg;
@@ -1581,12 +1607,55 @@ impl VoiceApp {
             self.last_tray_mode = mode;
             self.last_tray_bypass = self.config.bypass;
             if let Some(tray) = &mut self.tray {
-                tray.set_mode(mode, self.config.bypass);
+                tray.set_mode();
+            }
+        }
+    }
+
+    fn persist_now(&mut self) {
+        let _ = save_config(&self.config);
+        let _ = self.save_tx.send(self.config.clone());
+        self.saved_config = self.config.clone();
+        self.prev_config = self.config.clone();
+        self.dirty = false;
+        self.instant_save = false;
+        self.last_save = Instant::now();
+    }
+
+    fn capture_window_pos(&mut self, ctx: &egui::Context) {
+        if let Some(rect) = ctx.input(|i| i.viewport().outer_rect) {
+            let p = [rect.min.x, rect.min.y];
+            if p[0].is_finite() && p[1].is_finite() {
+                self.config.window_pos = Some(p);
+                self.last_window_pos = Some(p);
+            }
+        }
+        self.config.rack_open = self.rack_open;
+    }
+
+    fn track_window_pos(&mut self, ctx: &egui::Context) {
+        if let Some(rect) = ctx.input(|i| i.viewport().outer_rect) {
+            let p = [rect.min.x, rect.min.y];
+            if p[0].is_finite() && p[1].is_finite() && self.last_window_pos != Some(p) {
+                self.last_window_pos = Some(p);
+                self.window_pos_at = Some(Instant::now());
+            }
+        }
+        if let Some(at) = self.window_pos_at {
+            if at.elapsed() >= Duration::from_millis(500) {
+                self.window_pos_at = None;
+                if self.config.window_pos != self.last_window_pos {
+                    self.config.window_pos = self.last_window_pos;
+                    self.dirty = true;
+                    self.instant_save = true;
+                }
             }
         }
     }
 
     fn hide_to_tray(&mut self, ctx: &egui::Context) {
+        self.capture_window_pos(ctx);
+        self.persist_now();
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
         self.tray_hidden = true;
     }
@@ -1606,31 +1675,29 @@ impl VoiceApp {
                 TrayAction::Show => {
                     self.show_window(ctx);
                 }
-                TrayAction::ToggleBypass => {
-                    self.config.bypass = !self.config.bypass;
+                TrayAction::ToggleMute => {
+                    self.config.voice_muted = !self.config.voice_muted;
                     self.shared.apply(&self.config);
-                    let _ = save_config(&self.config);
-                    let _ = self.save_tx.send(self.config.clone());
-                    self.saved_config = self.config.clone();
-                    self.prev_config = self.config.clone();
-                    self.dirty = false;
-                    self.last_save = Instant::now();
+                    self.persist_now();
                 }
-                TrayAction::Preset(i) => {
-                    if let Some((name, cfg)) = self.factory.get(i).cloned() {
-                        self.apply_preset(&cfg, name);
-                        self.preset_sel = Some((true, i));
-                        let _ = save_config(&self.config);
-                        self.dirty = false;
-                        self.last_save = Instant::now();
+                TrayAction::ToggleMonitor => {
+                    self.config.monitor_enabled = !self.config.monitor_enabled;
+                    if self.config.monitor_enabled && !self.engine.mon_ok {
+                        self.needs_restart = true;
                     }
+                    self.shared.apply(&self.config);
+                    self.persist_now();
+                }
+                TrayAction::StopSoundpad => {
+                    self.soundpad.stop_all();
                 }
                 TrayAction::Exit => {
-                    let _ = save_config(&self.config);
-                    let _ = self.save_tx.send(self.config.clone());
-                    self.saved_config = self.config.clone();
-                    self.prev_config = self.config.clone();
+                    self.capture_window_pos(ctx);
+                    self.tray = None;
+                    self.persist_now();
+                    self.soundpad.flush_save();
                     self.exit_requested = true;
+                    self.exit_deadline = Some(Instant::now() + Duration::from_millis(200));
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
             }
@@ -1639,13 +1706,21 @@ impl VoiceApp {
     }
 
     fn poll_tray(&mut self, ctx: &egui::Context) {
-        if self.tray.is_some() {
-            let actions = self.tray.as_mut().unwrap().poll();
-            if !actions.is_empty() {
-                let ctx_clone = ctx.clone();
-                self.handle_tray_actions(actions, &ctx_clone);
-                return;
+        let mut actions: Vec<TrayAction> = Vec::new();
+        loop {
+            match self.tray_command.swap(0, Ordering::SeqCst) {
+                0 => break,
+                1 => actions.push(TrayAction::Show),
+                2 => actions.push(TrayAction::ToggleMute),
+                3 => actions.push(TrayAction::ToggleMonitor),
+                4 => actions.push(TrayAction::StopSoundpad),
+                5 => actions.push(TrayAction::Exit),
+                _ => {}
             }
+        }
+        if !actions.is_empty() {
+            self.handle_tray_actions(actions, ctx);
+            return;
         }
         self.sync_tray_mode();
     }
@@ -1873,6 +1948,8 @@ impl VoiceApp {
         }
         if rack_clicked {
             self.rack_open = !self.rack_open;
+            self.config.rack_open = self.rack_open;
+            self.dirty = true;
             let sz = if self.rack_open { egui::vec2(920.0, 620.0) } else { egui::vec2(460.0, 580.0) };
             ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(sz));
         }
@@ -1880,6 +1957,7 @@ impl VoiceApp {
             self.hide_to_tray(&ctx);
         }
         if close_clicked {
+            self.capture_window_pos(&ctx);
             let _ = save_config(&self.config);
             self.soundpad.flush_save();
             self.exit_requested = true;
@@ -2101,6 +2179,25 @@ impl VoiceApp {
                 self.soundpad.stop_all();
             }
         }
+        ui.add_space(6.0);
+        {
+            let mut autostart = self.autostart_tray;
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(8.0, 0.0);
+                module_switch(ui, &mut autostart);
+                let (lrect, _lr) = ui.allocate_exact_size(egui::vec2(280.0, 21.0), egui::Sense::hover());
+                ui.painter().with_clip_rect(lrect).text(lrect.left_center(), egui::Align2::LEFT_CENTER, "Запускать с Windows (в трей)", egui::FontId::proportional(12.5), C_WHITE);
+            });
+            if autostart != self.autostart_tray {
+                if set_autostart_in_tray(autostart) {
+                    self.autostart_tray = autostart;
+                    self.config.start_in_tray = autostart;
+                    self.touch();
+                } else {
+                    self.status_message = String::from("Не удалось изменить автозапуск Windows");
+                }
+            }
+        }
         ui.add_space(12.0);
         let control = self.soundpad.clone();
         let selected = self.sp_selected;
@@ -2177,6 +2274,7 @@ impl VoiceApp {
                 egui::pos2(inner.left() + (col as f32) * (tile_w + gap), inner.top() + (row as f32) * (tile_h + gap)),
                 egui::vec2(tile_w, tile_h),
             );
+            self.sp_pad_rects[idx] = Some(trect);
             let snap = control.pad_snapshot(idx);
             let is_selected = idx == selected;
             let tile_resp = ui.interact(trect, ui.scope_id().with(("desk_tile", idx)), egui::Sense::click());
@@ -3118,10 +3216,17 @@ impl VoiceApp {
             }
         }
         let dropped = ctx.input(|i| i.raw.dropped_files.iter().filter_map(|f| { let p = f.path().to_path_buf(); if p.as_os_str().is_empty() { None } else { Some(p) } }).collect::<Vec<_>>());
+        let dropped: Vec<std::path::PathBuf> = dropped.into_iter().filter(|p| {
+            p.extension().and_then(|e| e.to_str()).map(|e| matches!(e.to_ascii_lowercase().as_str(), "mp3" | "wav" | "ogg" | "flac")).unwrap_or(false)
+        }).collect();
         if dropped.is_empty() {
+            self.sp_message = String::from("Поддерживаются только файлы .mp3, .wav, .ogg и .flac");
             return;
         }
         let single = dropped.len() == 1;
+        let pad_under = ctx.input(|i| i.pointer.latest_pos()).and_then(|pos| {
+            self.sp_pad_rects.iter().position(|r| r.map(|rect| rect.contains(pos)).unwrap_or(false))
+        });
         let selected = self.sp_selected;
         let mut free_pads: Vec<usize> = Vec::new();
         for step in 1..PAD_COUNT {
@@ -3137,13 +3242,17 @@ impl VoiceApp {
         }
         let mut assigned_first: Option<usize> = None;
         let mut skipped = 0usize;
-        for (fi, path) in dropped.into_iter().enumerate() {
+        for (_fi, path) in dropped.into_iter().enumerate() {
             let target = if single {
-                Some(selected)
+                if let Some(under) = pad_under {
+                    Some(under)
+                } else if let Some(free) = free_pads.first().copied() {
+                    Some(free)
+                } else {
+                    Some(selected)
+                }
             } else if let Some(free) = free_pads.first().copied() {
                 Some(free)
-            } else if fi == 0 {
-                Some(selected)
             } else {
                 None
             };
@@ -3178,6 +3287,15 @@ impl eframe::App for VoiceApp {
             self.show_window(ctx);
         }
         self.poll_tray(ctx);
+        if let Some(deadline) = self.exit_deadline {
+            if Instant::now() >= deadline {
+                let _ = save_config(&self.config);
+                self.soundpad.flush_save();
+                std::process::exit(0);
+            }
+            ctx.request_repaint_after(Duration::from_millis(50));
+        }
+        self.track_window_pos(ctx);
         self.soundpad.poll();
         self.update_featured();
         if self.tray_hidden || ctx.input(|i| i.viewport().visible()) == Some(false) {
@@ -3193,6 +3311,7 @@ impl eframe::App for VoiceApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         if ctx.input(|i| i.viewport().close_requested()) && self.exit_requested {
+            self.capture_window_pos(&ctx);
             let _ = save_config(&self.config);
             self.soundpad.flush_save();
         }

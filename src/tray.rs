@@ -1,12 +1,90 @@
 use muda::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
-use tray_icon::{Icon, MouseButton, TrayIcon, TrayIconBuilder, TrayIconEvent};
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum TrayAction {
     Show,
-    ToggleBypass,
-    Preset(usize),
+    ToggleMute,
+    ToggleMonitor,
+    StopSoundpad,
     Exit,
+}
+
+static MAIN_HWND: AtomicUsize = AtomicUsize::new(0);
+
+fn wide_null(text: &str) -> Vec<u16> {
+    text.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+pub fn capture_main_hwnd() {
+    unsafe {
+        use windows_sys::Win32::UI::WindowsAndMessaging::FindWindowW;
+        let title = wide_null("MICGOVORIK");
+        let hwnd = FindWindowW(std::ptr::null(), title.as_ptr());
+        if !hwnd.is_null() {
+            MAIN_HWND.store(hwnd as usize, Ordering::SeqCst);
+        }
+    }
+}
+
+fn show_main_window_win32() {
+    unsafe {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{SetForegroundWindow, ShowWindow, SW_RESTORE, SW_SHOW};
+        if MAIN_HWND.load(Ordering::SeqCst) == 0 {
+            capture_main_hwnd();
+        }
+        let hwnd = MAIN_HWND.load(Ordering::SeqCst) as *mut std::ffi::c_void;
+        if !hwnd.is_null() {
+            ShowWindow(hwnd, SW_RESTORE);
+            ShowWindow(hwnd, SW_SHOW);
+            SetForegroundWindow(hwnd);
+        }
+    }
+}
+
+fn spawn_tray_event_thread(ctx: egui::Context, command: Arc<AtomicU8>) {
+    static SPAWNED: std::sync::Once = std::sync::Once::new();
+    SPAWNED.call_once(move || {
+        std::thread::spawn(move || {
+            loop {
+                let mut code: u8 = 0;
+                loop {
+                    match TrayIconEvent::receiver().try_recv() {
+                        Ok(TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. }) => code = 1,
+                        Ok(TrayIconEvent::DoubleClick { button: MouseButton::Left, .. }) => code = 1,
+                        Ok(_) => {}
+                        Err(_) => break,
+                    }
+                }
+                loop {
+                    match MenuEvent::receiver().try_recv() {
+                        Ok(ev) => {
+                            code = match ev.id.0.as_str() {
+                                "open" => 1,
+                                "mute" => 2,
+                                "monitor" => 3,
+                                "stop" => 4,
+                                "exit" => 5,
+                                _ => code,
+                            };
+                        }
+                        Err(_) => break,
+                    }
+                }
+                if code != 0 {
+                    command.store(code, Ordering::SeqCst);
+                    if code == 1 {
+                        show_main_window_win32();
+                    }
+                    ctx.request_repaint();
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+        });
+    });
 }
 
 fn inside_round_rect(u: f32, v: f32) -> bool {
@@ -80,70 +158,37 @@ pub fn app_icon_rgba() -> (Vec<u8>, u32, u32) {
     (data, 256, 256)
 }
 
+
 pub struct TrayController {
     tray: TrayIcon,
-    bypass_item: MenuItem,
 }
 
 impl TrayController {
-    pub fn new(preset_names: &[String]) -> Option<Self> {
+    pub fn new(ctx: egui::Context, command: Arc<AtomicU8>) -> Option<Self> {
         let menu = Menu::new();
         let open_item = MenuItem::with_id("open", "Развернуть", true, None);
-        let bypass_item = MenuItem::with_id("bypass", "Bypass голосового DSP: выкл", true, None);
-        menu.append(&open_item).ok()?;
-        menu.append(&bypass_item).ok()?;
-        menu.append(&PredefinedMenuItem::separator()).ok()?;
-        for (i, name) in preset_names.iter().enumerate() {
-            let item = MenuItem::with_id(format!("preset_{i}"), name.as_str(), true, None);
-            menu.append(&item).ok()?;
-        }
-        menu.append(&PredefinedMenuItem::separator()).ok()?;
+        let mute_item = MenuItem::with_id("mute", "Mute микрофона", true, None);
+        let monitor_item = MenuItem::with_id("monitor", "Прослушка", true, None);
+        let stop_item = MenuItem::with_id("stop", "Стоп саундпад", true, None);
         let exit_item = MenuItem::with_id("exit", "Выход", true, None);
+        menu.append(&open_item).ok()?;
+        menu.append(&PredefinedMenuItem::separator()).ok()?;
+        menu.append(&mute_item).ok()?;
+        menu.append(&monitor_item).ok()?;
+        menu.append(&stop_item).ok()?;
+        menu.append(&PredefinedMenuItem::separator()).ok()?;
         menu.append(&exit_item).ok()?;
         let (rgba, icon_w, icon_h) = app_icon_rgba();
         let icon = Icon::from_rgba(rgba, icon_w, icon_h).ok()?;
         let tray = TrayIconBuilder::new().with_menu(Box::new(menu)).with_tooltip("MICGOVORIK").with_icon(icon).build().ok()?;
-        Some(Self { tray, bypass_item })
+        spawn_tray_event_thread(ctx, command);
+        Some(Self { tray })
     }
 
-    pub fn poll(&mut self) -> Vec<TrayAction> {
-        let mut actions: Vec<TrayAction> = Vec::new();
-        loop {
-            match TrayIconEvent::receiver().try_recv() {
-                Ok(TrayIconEvent::Click { button: MouseButton::Left, .. }) => actions.push(TrayAction::Show),
-                Ok(TrayIconEvent::DoubleClick { .. }) => actions.push(TrayAction::Show),
-                Ok(_) => {}
-                Err(_) => break,
-            }
-        }
-        loop {
-            match MenuEvent::receiver().try_recv() {
-                Ok(ev) => {
-                    let id = ev.id.0.as_str();
-                    match id {
-                        "open" => actions.push(TrayAction::Show),
-                        "bypass" => actions.push(TrayAction::ToggleBypass),
-                        "exit" => actions.push(TrayAction::Exit),
-                        other => {
-                            if let Some(rest) = other.strip_prefix("preset_") {
-                                if let Ok(i) = rest.parse::<usize>() {
-                                    actions.push(TrayAction::Preset(i));
-                                }
-                            }
-                        }
-                    }
-                }
-                Err(_) => break,
-            }
-        }
-        actions
-    }
-
-    pub fn set_mode(&mut self, _mode: u8, bypass_on: bool) {
+    pub fn set_mode(&mut self) {
         let (rgba, icon_w, icon_h) = app_icon_rgba();
         if let Ok(icon) = Icon::from_rgba(rgba, icon_w, icon_h) {
             let _ = self.tray.set_icon(Some(icon));
         }
-        self.bypass_item.set_text(if bypass_on { "Bypass голосового DSP: вкл" } else { "Bypass голосового DSP: выкл" });
     }
 }

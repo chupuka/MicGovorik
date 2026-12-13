@@ -29,18 +29,46 @@ fn acquire_single_instance() -> bool {
     true
 }
 
+fn valid_window_position(pos: [f32; 2]) -> bool {
+    if !pos[0].is_finite() || !pos[1].is_finite() {
+        return false;
+    }
+    unsafe {
+        use windows_sys::Win32::UI::WindowsAndMessaging::*;
+        let vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+        let vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+        let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+        let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+        if vw <= 0 || vh <= 0 {
+            return (-10000.0..=10000.0).contains(&pos[0]) && (-10000.0..=10000.0).contains(&pos[1]);
+        }
+        pos[0] >= vx as f32 - 200.0 && pos[0] <= (vx + vw) as f32 - 100.0 && pos[1] >= vy as f32 - 40.0 && pos[1] <= (vy + vh) as f32 - 60.0
+    }
+}
+
 fn main() {
     if !acquire_single_instance() {
         std::process::exit(0);
     }
     let (icon_rgba, icon_w, icon_h) = tray::app_icon_rgba();
+    let start_cfg = state::load_config();
+    let start_hidden = std::env::args().any(|a| a == "--tray") || start_cfg.start_in_tray;
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_inner_size(if start_cfg.rack_open { [920.0, 620.0] } else { [460.0, 580.0] })
+        .with_min_inner_size([400.0, 520.0])
+        .with_title("MICGOVORIK")
+        .with_icon(egui::IconData { rgba: icon_rgba.into(), width: icon_w, height: icon_h })
+        .with_decorations(false);
+    if let Some(pos) = start_cfg.window_pos {
+        if valid_window_position(pos) {
+            viewport = viewport.with_position(egui::pos2(pos[0], pos[1]));
+        }
+    }
+    if start_hidden {
+        viewport = viewport.with_visible(false);
+    }
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_inner_size([460.0, 580.0])
-            .with_min_inner_size([400.0, 520.0])
-            .with_title("MICGOVORIK")
-            .with_icon(egui::IconData { rgba: icon_rgba.into(), width: icon_w, height: icon_h })
-            .with_decorations(false),
+        viewport,
         renderer: eframe::Renderer::Glow,
         ..Default::default()
     };
