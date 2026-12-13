@@ -399,7 +399,12 @@ impl PitchShifter {
     }
 
     fn process(&mut self, x: f32, enabled: bool, semitones: f32, mix: f32) -> f32 {
-        if !enabled {
+        if !enabled || semitones.abs() < 0.01 {
+            if semitones.abs() < 0.01 {
+                self.cur_semi = 0.0;
+            }
+            self.buf[self.write_pos] = x;
+            self.write_pos = (self.write_pos + 1) % PITCH_BUF;
             return x;
         }
         self.cur_semi += (semitones.clamp(-12.0, 12.0) - self.cur_semi) * 0.0015;
@@ -453,6 +458,9 @@ impl Saturation {
     fn process(&mut self, x: f32, enabled: bool, drive: f32, mix: f32) -> f32 {
         self.cur_drive += (drive.clamp(0.0, 1.0) - self.cur_drive) * 0.002;
         self.cur_mix += (mix.clamp(0.0, 1.0) - self.cur_mix) * 0.002;
+        if !enabled {
+            return x;
+        }
         let pre = self.pre.run(x);
         let g = 1.0 + self.cur_drive * 9.0;
         let a = g * pre;
@@ -461,9 +469,6 @@ impl Saturation {
         s -= self.dc;
         let makeup = 1.0 / (1.0 + self.cur_drive * 2.0);
         let y = self.post.run(s * makeup);
-        if !enabled {
-            return x;
-        }
         x * (1.0 - self.cur_mix) + y * self.cur_mix
     }
 }
@@ -517,6 +522,10 @@ impl RadioEffect {
     fn process(&mut self, x: f32, enabled: bool, drive: f32, mix: f32, noise_on: bool) -> f32 {
         self.cur_drive += (drive.clamp(0.0, 1.0) - self.cur_drive) * 0.002;
         self.cur_mix += (mix.clamp(0.0, 1.0) - self.cur_mix) * 0.002;
+        if !enabled {
+            self.beep_left = 0;
+            return x;
+        }
         let filtered = self.lp.run(self.hp.run(x));
         let g = 1.0 + self.cur_drive * 14.0;
         let mut y = (filtered * g).clamp(-0.89, 0.89);
@@ -534,10 +543,6 @@ impl RadioEffect {
             let t = self.beep_left as f32 / (BEEP_TOTAL as f32);
             y += osc * t.powf(1.2) * 0.45;
             self.beep_left -= 1;
-        }
-        if !enabled {
-            self.beep_left = 0;
-            return x;
         }
         x * (1.0 - self.cur_mix) + y * self.cur_mix
     }
@@ -624,7 +629,11 @@ impl ReverbEffect {
     }
 
     fn process(&mut self, x: f32, enabled: bool, room: f32, damping: f32, mix: f32) -> f32 {
-        let target = if enabled { mix.clamp(0.0, 1.0) } else { 0.0 };
+        if !enabled {
+            self.cur_mix = 0.0;
+            return x;
+        }
+        let target = mix.clamp(0.0, 1.0);
         self.cur_mix += (target - self.cur_mix) * 0.002;
         let feedback = 0.72 + room.clamp(0.0, 1.0) * 0.26;
         let damp = damping.clamp(0.0, 1.0);
@@ -866,6 +875,26 @@ mod tests {
         let mut silence = [0.0f32; RN_FRAME];
         rn_fresh.process_frame(&mut silence, &on);
         assert!(silence.iter().all(|&s| s.abs() < 1.0e-4));
+    }
+
+    #[test]
+    fn disabled_effects_are_hard_bypass() {
+        let mut pitch = PitchShifter::new();
+        let mut sat = Saturation::new();
+        let mut radio = RadioEffect::new();
+        let mut reverb = ReverbEffect::new();
+        let mut comp = Compressor::new();
+        for n in 0..4800 {
+            let x = 0.6f32 * (n as f32 * 0.02).sin();
+            let _ = pitch.process(x, true, 5.0, 1.0);
+            assert_eq!(pitch.process(x, true, 0.0, 1.0), x);
+            assert_eq!(pitch.process(x, true, 0.005, 1.0), x);
+            assert_eq!(pitch.process(x, false, 5.0, 1.0), x);
+            assert_eq!(sat.process(x, false, 0.9, 1.0), x);
+            assert_eq!(radio.process(x, false, 0.9, 1.0, true), x);
+            assert_eq!(reverb.process(x, false, 0.9, 0.5, 0.8), x);
+            assert_eq!(comp.process(x, false, -10.0, 4.0, 0.99, 0.99, 2.0), x);
+        }
     }
 
     #[test]

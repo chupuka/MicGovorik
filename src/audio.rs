@@ -17,8 +17,8 @@ const IN_CAPACITY: usize = RING_CAPACITY * 2;
 
 const MON_CAPACITY: usize = RING_CAPACITY;
 const UI_CAPACITY: usize = 8192;
-pub const RING_CAPACITY: usize = 8192;
-pub const TARGET_FILL: usize = 1920;
+pub const RING_CAPACITY: usize = 16384;
+pub const TARGET_FILL: usize = 3840;
 const DAW_BLOCK: usize = 480;
 const STAGE_CAPACITY: usize = 16384;
 const CALLBACK_CHUNK: usize = 4096;
@@ -554,6 +554,9 @@ fn $name(dev: &cpal::Device, cfg: StreamConfig, mut prod: HeapProd<f32>, mut pro
         let frames = data.len() / channels;
         let mut scratch = [0.0f32; 256];
         let mut done = 0usize;
+        let mut raw_peak = 0.0f32;
+        let mut raw_power = 0.0f64;
+        let mut raw_count = 0.0f64;
         while done < frames {
             let chunk = (frames - done).min(256);
             for i in 0..chunk {
@@ -563,6 +566,10 @@ fn $name(dev: &cpal::Device, cfg: StreamConfig, mut prod: HeapProd<f32>, mut pro
                     sum += conv(data[base + c]);
                 }
                 scratch[i] = sum / (channels as f32);
+                let raw = scratch[i];
+                raw_peak = raw_peak.max(raw.abs());
+                raw_power += f64::from(raw) * f64::from(raw);
+                raw_count += 1.0;
             }
             if let Some(res) = resampler.as_mut() {
                 res.process(&scratch[..chunk], &mut prod, &err_data);
@@ -572,6 +579,9 @@ fn $name(dev: &cpal::Device, cfg: StreamConfig, mut prod: HeapProd<f32>, mut pro
             let _ = prod_ui.push_slice(&scratch[..chunk]);
             done += chunk;
         }
+        meters_data.raw_input_peak.store(raw_peak.to_bits(), Ordering::Relaxed);
+        let raw_rms_db = 10.0 * (raw_power / raw_count.max(1.0)).max(1.0e-12).log10();
+        meters_data.raw_input_rms_db.store((raw_rms_db as f32).to_bits(), Ordering::Relaxed);
         meters_data.in_fill_samples.store(prod.occupied_len() as u32, Ordering::Relaxed);
     }, move |_e| {
         err_flag.store(true, Ordering::Relaxed);

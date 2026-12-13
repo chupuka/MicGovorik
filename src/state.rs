@@ -567,6 +567,8 @@ pub struct Meters {
     pub voice_zero_samples: AtomicU32,
     pub dsp_load_permille: AtomicU32,
     pub in_fill_samples: AtomicU32,
+    pub raw_input_peak: AtomicU32,
+    pub raw_input_rms_db: AtomicU32,
 }
 
 impl Meters {
@@ -583,6 +585,8 @@ impl Meters {
             voice_zero_samples: AtomicU32::new(0),
             dsp_load_permille: AtomicU32::new(0),
             in_fill_samples: AtomicU32::new(0),
+            raw_input_peak: AtomicU32::new(0),
+            raw_input_rms_db: AtomicU32::new(0),
         }
     }
 
@@ -603,6 +607,10 @@ impl Meters {
     pub fn dsp_load_percent(&self) -> f32 { self.dsp_load_permille.load(Ordering::Relaxed) as f32 / 10.0 }
 
     pub fn in_fill_samples(&self) -> u32 { self.in_fill_samples.load(Ordering::Relaxed) }
+
+    pub fn raw_input_peak(&self) -> f32 { load_f32(&self.raw_input_peak) }
+
+    pub fn raw_input_rms_db(&self) -> f32 { load_f32(&self.raw_input_rms_db) }
 
 }
 

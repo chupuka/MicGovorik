@@ -1676,6 +1676,7 @@ impl VoiceApp {
                     tip.push_str(&self.engine.last_error);
                 }
                 tip.push_str(&format!("\nDSP {}% · очередь {} мс", self.meters.dsp_load_percent() as u32, self.meters.in_fill_samples() / 48));
+                tip.push_str(&format!("\nRaw вход: пик {:.1} dB · RMS {:.1} dB", linear_to_db(self.meters.raw_input_peak().max(1.0e-6)), self.meters.raw_input_rms_db()));
                 let dropped = self.meters.dropped_main_blocks() + self.meters.dropped_monitor_blocks();
                 if dropped > 0 {
                     tip.push_str(&format!("\nПропущено блоков: {dropped}"));
@@ -1826,33 +1827,17 @@ impl VoiceApp {
             let mut items: Vec<(std::borrow::Cow<'static, str>, bool, usize, f32, bool)> = Vec::new();
             for (i, (name, cfg)) in self.factory.iter().enumerate() {
                 let label = shorts.get(i).map(|s| std::borrow::Cow::Borrowed(*s)).unwrap_or_else(|| std::borrow::Cow::Owned(truncate_chars(name, 14)));
-                let cw = ((label.chars().count() as f32) * 6.4 + 24.0).clamp(50.0, 150.0);
+                let cw = ((label.chars().count() as f32) * 6.4 + 14.0).clamp(44.0, 150.0);
                 items.push((label, true, i, cw, self.preset_sel == Some((true, i)) || (self.preset_sel.is_none() && self.preset_match(cfg))));
             }
             for (i, p) in self.user_presets.iter().enumerate() {
                 let label: std::borrow::Cow<'static, str> = std::borrow::Cow::Owned(truncate_chars(&p.name, 16));
-                let cw = ((label.chars().count() as f32) * 6.4 + 24.0).clamp(50.0, 150.0);
+                let cw = ((label.chars().count() as f32) * 6.4 + 14.0).clamp(44.0, 150.0);
                 items.push((label, false, i, cw, self.preset_sel == Some((false, i)) || (self.preset_sel.is_none() && self.preset_match(&p.config))));
             }
-            let mut wrap_rows = 1usize;
-            let mut wrap_w = 0.0f32;
-            for item in &items {
-                let need = if wrap_w > 0.0 { wrap_w + 8.0 + item.3 } else { item.3 };
-                if wrap_w > 0.0 && need > rect.width() {
-                    wrap_rows += 1;
-                    wrap_w = item.3;
-                } else {
-                    wrap_w = need;
-                }
-            }
-            let plus_need = if wrap_w > 0.0 { wrap_w + 8.0 + 38.0 } else { 38.0 };
-            if wrap_w > 0.0 && plus_need > rect.width() {
-                wrap_rows += 1;
-            }
-            presets_h = wrap_rows as f32 * 26.0 + (wrap_rows.saturating_sub(1) as f32) * 6.0;
             let presets_rect = egui::Rect::from_min_size(
                 egui::pos2(rect.left(), y),
-                egui::vec2(rect.width(), presets_h + 4.0),
+                egui::vec2(rect.width(), (rect.bottom() - y).max(26.0)),
             );
             let mut child = ui.new_child(
                 egui::UiBuilder::new()
@@ -1860,10 +1845,14 @@ impl VoiceApp {
                     .layout(egui::Layout::left_to_right(egui::Align::Center)),
             );
             child.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
+            child.spacing_mut().button_padding.x = 7.0;
+            let mut wrapped_bottom = y;
             child.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
+                ui.spacing_mut().button_padding.x = 7.0;
                 for (label, is_factory, idx, cw, active) in &items {
                     let (crect, cresp) = ui.allocate_exact_size(egui::vec2(*cw, 26.0), egui::Sense::click());
+                    wrapped_bottom = wrapped_bottom.max(crect.bottom());
                     let cp = ui.painter();
                     let fill = if *active {
                         rgba(94, 158, 255, 46)
@@ -1887,6 +1876,7 @@ impl VoiceApp {
                     }
                 }
                 let (prect, presp) = ui.allocate_exact_size(egui::vec2(38.0, 26.0), egui::Sense::click());
+                wrapped_bottom = wrapped_bottom.max(prect.bottom());
                 let pp = ui.painter();
                 pp.rect_filled(prect, 8.0, if presp.hovered() { rgba(255, 255, 255, 28) } else { rgba(255, 255, 255, 18) });
                 pp.text(prect.center(), egui::Align2::CENTER_CENTER, "+", egui::FontId::proportional(14.0), C_WHITE);
@@ -1896,6 +1886,7 @@ impl VoiceApp {
                 }
                 plus_rect = Some(prect);
             });
+            presets_h = wrapped_bottom - y;
         }
         if let Some(i) = pending_f {
             if let Some((name, cfg)) = self.factory.get(i).cloned() {
