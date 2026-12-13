@@ -206,7 +206,13 @@ pub fn save_config(config: &Config) -> std::io::Result<()> {
         std::fs::create_dir_all(parent)?;
     }
     let text = serde_json::to_string_pretty(config).map_err(std::io::Error::other)?;
-    std::fs::write(&path, text)
+    let tmp = path.with_extension("tmp");
+    std::fs::write(&tmp, text)?;
+    if let Err(e) = std::fs::rename(&tmp, &path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(())
 }
 
 #[derive(Clone, Copy, Debug)]
