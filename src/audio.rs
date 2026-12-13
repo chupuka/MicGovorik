@@ -4,6 +4,9 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{SampleFormat, StreamConfig};
 use ringbuf::traits::{Consumer, Observer, Producer, Split};
 use ringbuf::{HeapCons, HeapProd, HeapRb};
+use rubato::audioadapter::{Adapter, AdapterMut};
+use rubato::audioadapter_buffers::owned::InterleavedOwned;
+use rubato::{Adjustable, Async, FixedAsync, Resampler, SincInterpolationParameters, WindowFunction};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread::JoinHandle;
@@ -75,16 +78,30 @@ fn add_candidate(list: &mut Vec<(StreamConfig, SampleFormat)>, cfg: StreamConfig
     if format_rank(fmt) >= 2 {
         return;
     }
-    if list.iter().any(|(c, f)| c.channels == cfg.channels && c.sample_rate == cfg.sample_rate && *f == fmt) {
+    let same_buffer = |a: &cpal::BufferSize, b: &cpal::BufferSize| match (a, b) {
+        (cpal::BufferSize::Default, cpal::BufferSize::Default) => true,
+        (cpal::BufferSize::Fixed(x), cpal::BufferSize::Fixed(y)) => x == y,
+        _ => false,
+    };
+    if list.iter().any(|(c, f)| c.channels == cfg.channels && c.sample_rate == cfg.sample_rate && *f == fmt && same_buffer(&c.buffer_size, &cfg.buffer_size)) {
         return;
     }
     list.push((cfg, fmt));
 }
 
+fn add_candidate_both(list: &mut Vec<(StreamConfig, SampleFormat)>, cfg: StreamConfig, fmt: SampleFormat) {
+    let mut fixed = cfg.clone();
+    fixed.buffer_size = cpal::BufferSize::Fixed(480);
+    add_candidate(list, fixed, fmt);
+    let mut fallback = cfg;
+    fallback.buffer_size = cpal::BufferSize::Default;
+    add_candidate(list, fallback, fmt);
+}
+
 fn config_candidates(ranges: Vec<cpal::SupportedStreamConfigRange>, default_cfg: Option<cpal::SupportedStreamConfig>) -> Vec<(StreamConfig, SampleFormat)> {
     let mut out: Vec<(StreamConfig, SampleFormat)> = Vec::new();
     if let Some(d) = default_cfg {
-        add_candidate(&mut out, d.config(), d.sample_format());
+        add_candidate_both(&mut out, d.config(), d.sample_format());
     }
     let mut decorated: Vec<(u32, u32, u32, cpal::SupportedStreamConfigRange)> = Vec::new();
     for range in ranges {
@@ -109,7 +126,7 @@ fn config_candidates(ranges: Vec<cpal::SupportedStreamConfigRange>, default_cfg:
         for rate in [48000u32, 44100u32] {
             if range.contains_rate(rate) {
                 if let Some(s) = range.try_with_sample_rate(rate) {
-                    add_candidate(&mut out, s.config(), s.sample_format());
+                    add_candidate_both(&mut out, s.config(), s.sample_format());
                     added = true;
                 }
             }
@@ -117,7 +134,7 @@ fn config_candidates(ranges: Vec<cpal::SupportedStreamConfigRange>, default_cfg:
         if !added {
             let rate = if 48000 < range.min_sample_rate() { range.min_sample_rate() } else { range.max_sample_rate() };
             if let Some(s) = range.try_with_sample_rate(rate) {
-                add_candidate(&mut out, s.config(), s.sample_format());
+                add_candidate_both(&mut out, s.config(), s.sample_format());
             }
         }
     }
@@ -136,130 +153,136 @@ fn output_candidates(dev: &cpal::Device) -> Vec<(StreamConfig, SampleFormat)> {
     config_candidates(ranges, default_cfg)
 }
 
-struct OutPull {
-    prev: f32,
-    next: f32,
-    has_next: bool,
-    phase: f64,
-    step: f64,
+fn low_latency_sinc() -> SincInterpolationParameters {
+    SincInterpolationParameters::new(64, WindowFunction::BlackmanHarris2)
 }
 
-impl OutPull {
+struct PriorityHandle(Option<audio_thread_priority::RtPriorityHandle>);
+
+unsafe impl Send for PriorityHandle {}
+
+impl PriorityHandle {
+    fn ensure(&mut self) {
+        if self.0.is_none() {
+            self.0 = audio_thread_priority::promote_current_thread_to_real_time(480, 48000).ok();
+        }
+    }
+}
+
+struct OutRubato {
+    resampler: Async<f32>,
+    in_buf: InterleavedOwned<f32>,
+    out_buf: InterleavedOwned<f32>,
+    leftover: Vec<f32>,
+    pos: usize,
+    pending_in: Vec<f32>,
+}
+
+fn make_out_rubato(out_rate: u32) -> Option<OutRubato> {
+    if out_rate == SAMPLE_RATE {
+        return None;
+    }
+    let ratio = f64::from(out_rate) / f64::from(SAMPLE_RATE);
+    let params = low_latency_sinc();
+    let resampler = Async::<f32>::new_sinc(ratio, 1.01, &params, 480, 1, FixedAsync::Output).ok()?;
+    let in_frames = resampler.input_frames_next();
+    let out_frames = resampler.output_frames_max();
+    Some(OutRubato {
+        resampler,
+        in_buf: InterleavedOwned::new(0.0, 1, in_frames),
+        out_buf: InterleavedOwned::new(0.0, 1, out_frames),
+        leftover: Vec::with_capacity(1024),
+        pos: 0,
+        pending_in: Vec::with_capacity(2048),
+    })
+}
+
+struct OutState {
+    rub: Option<OutRubato>,
+    scratch: Vec<f32>,
+    last: f32,
+    promo: PriorityHandle,
+}
+
+impl OutState {
     fn new(out_rate: u32) -> Self {
         Self {
-            prev: 0.0,
-            next: 0.0,
-            has_next: false,
-            phase: 0.0,
-            step: f64::from(SAMPLE_RATE) / f64::from(out_rate.max(1)),
+            rub: make_out_rubato(out_rate),
+            scratch: vec![0.0f32; 1024],
+            last: 0.0,
+            promo: PriorityHandle(None),
         }
     }
 
-    fn sample(&mut self, cons: &mut HeapCons<f32>) -> f32 {
-        if !self.has_next {
-            match cons.try_pop() {
-                Some(s) => { self.prev = s; }
-                None => return 0.0,
-            }
-            match cons.try_pop() {
-                Some(s) => {
-                    self.next = s;
-                    self.has_next = true;
-                    self.phase = 0.0;
-                }
-                None => return self.prev,
-            }
+    fn ensure_promo(&mut self) {
+        if self.promo.0.is_none() {
+            self.promo.0 = audio_thread_priority::promote_current_thread_to_real_time(480, 48000).ok();
         }
-        let out = self.prev + (self.next - self.prev) * (self.phase as f32);
-        self.phase += self.step;
-        while self.phase >= 1.0 {
-            self.phase -= 1.0;
-            self.prev = self.next;
-            match cons.try_pop() {
-                Some(s) => { self.next = s; }
-                None => {
-                    self.has_next = false;
+    }
+
+    fn fill_mono(&mut self, cons: &mut HeapCons<f32>, out: &mut [f32]) {
+        let mut filled = 0usize;
+        while filled < out.len() {
+            if let Some(rub) = &mut self.rub {
+                if rub.pos < rub.leftover.len() {
+                    let take = (rub.leftover.len() - rub.pos).min(out.len() - filled);
+                    out[filled..filled + take].copy_from_slice(&rub.leftover[rub.pos..rub.pos + take]);
+                    rub.pos += take;
+                    filled += take;
+                    continue;
+                }
+                let mut attempts = 0usize;
+                while rub.pending_in.len() < rub.resampler.input_frames_next() && attempts < 4 {
+                    attempts += 1;
+                    let n = cons.pop_slice(&mut self.scratch);
+                    if n == 0 {
+                        break;
+                    }
+                    rub.pending_in.extend_from_slice(&self.scratch[..n]);
+                }
+                if rub.pending_in.len() < rub.resampler.input_frames_next() {
                     break;
                 }
+                let need_in = rub.resampler.input_frames_next();
+                rub.in_buf.copy_from_slice_to_channel(0, 0, &rub.pending_in[..need_in]);
+                rub.pending_in.drain(..need_in);
+                match rub.resampler.process_into_buffer(&rub.in_buf, &mut rub.out_buf, None) {
+                    Ok((_, produced)) => {
+                        if produced == 0 {
+                            break;
+                        }
+                        let mut tmp = [0.0f32; 1024];
+                        rub.out_buf.copy_from_channel_to_slice(0, 0, &mut tmp);
+                        rub.leftover.clear();
+                        rub.leftover.extend_from_slice(&tmp[..produced.min(1024)]);
+                        rub.pos = 0;
+                    }
+                    Err(_) => break,
+                }
+            } else {
+                let n = cons.pop_slice(&mut out[filled..]);
+                if n == 0 {
+                    break;
+                }
+                filled += n;
             }
         }
-        out
-    }
-}
-
-struct InResampler {
-    pending: Vec<f32>,
-    base: i64,
-    hist_m1: f32,
-    hist_m2: f32,
-    cursor: f64,
-    step: f64,
-}
-
-impl InResampler {
-    fn new(rate: u32) -> Self {
-        Self {
-            pending: Vec::with_capacity(8192),
-            base: 0,
-            hist_m1: 0.0,
-            hist_m2: 0.0,
-            cursor: 0.0,
-            step: f64::from(rate.max(1)) / f64::from(SAMPLE_RATE),
+        if filled > 0 {
+            self.last = out[filled - 1];
         }
-    }
-
-    fn set_step(&mut self, rate: u32, adj: f32) {
-        self.step = (f64::from(rate.max(1)) / f64::from(SAMPLE_RATE)) * (1.0 + f64::from(adj));
-    }
-
-    fn at(&self, rel: i64) -> f32 {
-        if rel == -1 {
-            self.hist_m1
-        } else if rel == -2 {
-            self.hist_m2
-        } else if rel < 0 {
-            0.0
-        } else if (rel as usize) < self.pending.len() {
-            self.pending[rel as usize]
-        } else {
-            *self.pending.last().unwrap_or(&0.0)
-        }
-    }
-
-    fn process(&mut self, raw: &[f32], out: &mut Vec<f32>) {
-        self.pending.extend_from_slice(raw);
-        loop {
-            let idx = self.cursor.floor() as i64 - self.base;
-            if idx < 0 {
-                self.cursor = self.base as f64;
-                continue;
-            }
-            if (idx as usize) + 1 >= self.pending.len() {
-                break;
-            }
-            let t = (self.cursor - (self.base + idx) as f64) as f32;
-            let p0 = self.at(idx - 1);
-            let p1 = self.at(idx);
-            let p2 = self.at(idx + 1);
-            let p3 = self.at(idx + 2);
-            let v = 0.5 * ((2.0 * p1) + (-p0 + p2) * t + (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3) * t * t + (-p0 + 3.0 * p1 - 3.0 * p2 + p3) * t * t * t);
-            out.push(v);
-            self.cursor += self.step;
-        }
-        let keep = (self.cursor.floor() as i64 - 1) - self.base;
-        if keep > 0 {
-            let idx = keep as usize;
-            self.hist_m2 = self.at(keep - 2);
-            self.hist_m1 = self.at(keep - 1);
-            self.pending.drain(..idx);
-            self.base += keep;
+        while filled < out.len() {
+            self.last *= 0.95;
+            out[filled] = self.last;
+            filled += 1;
         }
     }
 }
 
-fn build_input_f32(dev: &cpal::Device, cfg: StreamConfig, mut prod: HeapProd<f32>, mut prod_ui: HeapProd<f32>, err_flag: Arc<AtomicBool>) -> Result<cpal::Stream, String> {
+fn build_input_f32(dev: &cpal::Device, cfg: StreamConfig, mut prod: HeapProd<f32>, mut prod_ui: HeapProd<f32>, err_flag: Arc<AtomicBool>, wake: Arc<std::sync::OnceLock<std::thread::Thread>>) -> Result<cpal::Stream, String> {
     let channels = cfg.channels.max(1) as usize;
+    let mut promo = PriorityHandle(None);
     dev.build_input_stream::<f32, _, _>(cfg, move |data, _info| {
+        promo.ensure();
         let frames = data.len() / channels;
         let mut scratch = [0.0f32; 256];
         let mut done = 0usize;
@@ -277,14 +300,19 @@ fn build_input_f32(dev: &cpal::Device, cfg: StreamConfig, mut prod: HeapProd<f32
             let _ = prod_ui.push_slice(&scratch[..chunk]);
             done += chunk;
         }
+        if let Some(thread) = wake.get() {
+            thread.unpark();
+        }
     }, move |_e| {
         err_flag.store(true, Ordering::Relaxed);
     }, None).map_err(|e| e.to_string())
 }
 
-fn build_input_i16(dev: &cpal::Device, cfg: StreamConfig, mut prod: HeapProd<f32>, mut prod_ui: HeapProd<f32>, err_flag: Arc<AtomicBool>) -> Result<cpal::Stream, String> {
+fn build_input_i16(dev: &cpal::Device, cfg: StreamConfig, mut prod: HeapProd<f32>, mut prod_ui: HeapProd<f32>, err_flag: Arc<AtomicBool>, wake: Arc<std::sync::OnceLock<std::thread::Thread>>) -> Result<cpal::Stream, String> {
     let channels = cfg.channels.max(1) as usize;
+    let mut promo = PriorityHandle(None);
     dev.build_input_stream::<i16, _, _>(cfg, move |data, _info| {
+        promo.ensure();
         let frames = data.len() / channels;
         let mut scratch = [0.0f32; 256];
         let mut done = 0usize;
@@ -302,6 +330,9 @@ fn build_input_i16(dev: &cpal::Device, cfg: StreamConfig, mut prod: HeapProd<f32
             let _ = prod_ui.push_slice(&scratch[..chunk]);
             done += chunk;
         }
+        if let Some(thread) = wake.get() {
+            thread.unpark();
+        }
     }, move |_e| {
         err_flag.store(true, Ordering::Relaxed);
     }, None).map_err(|e| e.to_string())
@@ -309,8 +340,10 @@ fn build_input_i16(dev: &cpal::Device, cfg: StreamConfig, mut prod: HeapProd<f32
 
 fn build_output_f32(dev: &cpal::Device, cfg: StreamConfig, mut cons: HeapCons<f32>, monitor: Option<Arc<SharedParams>>, err_flag: Arc<AtomicBool>) -> Result<cpal::Stream, String> {
     let channels = cfg.channels.max(1) as usize;
-    let mut pull = OutPull::new(cfg.sample_rate);
+    let mut state = OutState::new(cfg.sample_rate);
+    let mut tmp: Vec<f32> = Vec::with_capacity(1024);
     dev.build_output_stream::<f32, _, _>(cfg, move |data, _info| {
+        state.ensure_promo();
         if let Some(sh) = &monitor {
             if !sh.monitor_enabled.load(Ordering::Relaxed) {
                 let mut scratch = [0.0f32; 512];
@@ -320,11 +353,13 @@ fn build_output_f32(dev: &cpal::Device, cfg: StreamConfig, mut cons: HeapCons<f3
             }
         }
         let frames = data.len() / channels;
+        tmp.clear();
+        tmp.resize(frames, 0.0);
+        state.fill_mono(&mut cons, &mut tmp);
         for f in 0..frames {
-            let s = pull.sample(&mut cons);
             let idx = f * channels;
             for c in 0..channels {
-                data[idx + c] = s;
+                data[idx + c] = tmp[f];
             }
         }
     }, move |_e| {
@@ -334,8 +369,10 @@ fn build_output_f32(dev: &cpal::Device, cfg: StreamConfig, mut cons: HeapCons<f3
 
 fn build_output_i16(dev: &cpal::Device, cfg: StreamConfig, mut cons: HeapCons<f32>, monitor: Option<Arc<SharedParams>>, err_flag: Arc<AtomicBool>) -> Result<cpal::Stream, String> {
     let channels = cfg.channels.max(1) as usize;
-    let mut pull = OutPull::new(cfg.sample_rate);
+    let mut state = OutState::new(cfg.sample_rate);
+    let mut tmp: Vec<f32> = Vec::with_capacity(1024);
     dev.build_output_stream::<i16, _, _>(cfg, move |data, _info| {
+        state.ensure_promo();
         if let Some(sh) = &monitor {
             if !sh.monitor_enabled.load(Ordering::Relaxed) {
                 let mut scratch = [0.0f32; 512];
@@ -345,9 +382,11 @@ fn build_output_i16(dev: &cpal::Device, cfg: StreamConfig, mut cons: HeapCons<f3
             }
         }
         let frames = data.len() / channels;
+        tmp.clear();
+        tmp.resize(frames, 0.0);
+        state.fill_mono(&mut cons, &mut tmp);
         for f in 0..frames {
-            let s = pull.sample(&mut cons);
-            let v = (s.clamp(-1.0, 1.0) * 32767.0) as i16;
+            let v = (tmp[f].clamp(-1.0, 1.0) * 32767.0) as i16;
             let idx = f * channels;
             for c in 0..channels {
                 data[idx + c] = v;
@@ -366,32 +405,64 @@ fn build_output_by_fmt(dev: &cpal::Device, cfg: StreamConfig, fmt: SampleFormat,
     }
 }
 
-fn dsp_loop(mut cons_in: HeapCons<f32>, mut prod_out: HeapProd<f32>, mut prod_mon: HeapProd<f32>, mut prod_ui_out: HeapProd<f32>, in_rate: u32, running: Arc<AtomicBool>, shared: Arc<SharedParams>, meters: Arc<Meters>, err_in: Arc<AtomicBool>, err_out: Arc<AtomicBool>, err_mon: Arc<AtomicBool>) {
+fn dsp_loop(mut cons_in: HeapCons<f32>, mut prod_out: HeapProd<f32>, mut prod_mon: HeapProd<f32>, mut prod_ui_out: HeapProd<f32>, in_rate: u32, running: Arc<AtomicBool>, shared: Arc<SharedParams>, meters: Arc<Meters>, err_in: Arc<AtomicBool>, err_out: Arc<AtomicBool>, err_mon: Arc<AtomicBool>, wake_slot: Arc<std::sync::OnceLock<std::thread::Thread>>) {
+    let _ = wake_slot.set(std::thread::current());
+    let mut promo = audio_thread_priority::promote_current_thread_to_real_time(480, 48000).ok();
     let mut processor = Processor::new();
-    let mut resampler = InResampler::new(in_rate);
+    let in_ratio = 48000.0f64 / f64::from(in_rate.max(1));
+    let sinc_params = low_latency_sinc();
+    let mut in_resampler = Async::<f32>::new_sinc(in_ratio, 1.01, &sinc_params, 480, 1, FixedAsync::Input).ok();
+    let mut res_in_buf = in_resampler.as_ref().map(|r| InterleavedOwned::<f32>::new(0.0, 1, r.input_frames_next()));
+    let mut res_out_buf = in_resampler.as_ref().map(|r| InterleavedOwned::<f32>::new(0.0, 1, r.output_frames_max()));
+    let mut staging: Vec<f32> = Vec::with_capacity(8192);
     let mut raw_buf = vec![0.0f32; 4096];
     let mut resampled: Vec<f32> = Vec::with_capacity(4096);
     let mut processed: Vec<f32> = Vec::with_capacity(4096);
     let mut settled: usize = 0;
+    let mut pi_integral = 0.0f64;
+    let mut ratio_rel = 1.0f64;
     while running.load(Ordering::Relaxed) {
         let occupied = cons_in.occupied_len();
         if occupied < 96 {
-            std::thread::sleep(Duration::from_micros(300));
+            std::thread::park_timeout(Duration::from_millis(5));
             continue;
         }
         let capacity = cons_in.capacity().get().max(1) as f32;
         let fill_in = occupied as f32 / capacity;
         let out_capacity = prod_out.capacity().get().max(1) as f32;
         let fill_out = prod_out.occupied_len() as f32 / out_capacity;
-        let adj = (((fill_in - TARGET_FILL) + (TARGET_FILL - fill_out)) * 0.02).clamp(-0.005, 0.005);
-        resampler.set_step(in_rate, adj);
         let n = cons_in.pop_slice(&mut raw_buf);
         if n == 0 {
-            std::thread::sleep(Duration::from_micros(300));
+            std::thread::park_timeout(Duration::from_millis(5));
             continue;
         }
+        staging.extend_from_slice(&raw_buf[..n]);
         resampled.clear();
-        resampler.process(&raw_buf[..n], &mut resampled);
+        if let Some(res) = &mut in_resampler {
+            let err = f64::from((fill_in - TARGET_FILL) + (fill_out - TARGET_FILL));
+            pi_integral = (pi_integral + err * 0.0002).clamp(-0.004, 0.004);
+            let desired = (1.0 - (err * 0.004 + pi_integral)).clamp(0.995, 1.005);
+            ratio_rel += (desired - ratio_rel).clamp(-0.0001, 0.0001);
+            let _ = res.set_resample_ratio_relative(ratio_rel, false);
+            if let (Some(ib), Some(ob)) = (&mut res_in_buf, &mut res_out_buf) {
+                while staging.len() >= res.input_frames_next() {
+                    let need = res.input_frames_next();
+                    ib.copy_from_slice_to_channel(0, 0, &staging[..need]);
+                    staging.drain(..need);
+                    match res.process_into_buffer(ib, ob, None) {
+                        Ok((_, produced)) => {
+                            let mut tmp = [0.0f32; 2048];
+                            ob.copy_from_channel_to_slice(0, 0, &mut tmp);
+                            resampled.extend_from_slice(&tmp[..produced.min(2048)]);
+                        }
+                        Err(_) => break,
+                    }
+                }
+            }
+        } else {
+            resampled.extend_from_slice(&staging);
+            staging.clear();
+        }
         processed.clear();
         processor.process_block(&resampled, &mut processed, &shared, &meters);
         let vacant = prod_out.vacant_len();
@@ -411,6 +482,9 @@ fn dsp_loop(mut cons_in: HeapCons<f32>, mut prod_out: HeapProd<f32>, mut prod_mo
             err_out.store(false, Ordering::Relaxed);
             err_mon.store(false, Ordering::Relaxed);
         }
+    }
+    if let Some(handle) = promo.take() {
+        let _ = audio_thread_priority::demote_current_thread_from_real_time(handle);
     }
 }
 
@@ -477,6 +551,7 @@ impl AudioEngine {
         self.last_error = String::new();
         let mut errors: Vec<String> = Vec::new();
         let host = cpal::default_host();
+        let wake_slot = Arc::new(std::sync::OnceLock::new());
         let mut in_stream: Option<cpal::Stream> = None;
         let mut cons_in: Option<HeapCons<f32>> = None;
         let mut in_rate: u32 = SAMPLE_RATE;
@@ -491,8 +566,8 @@ impl AudioEngine {
                     let ui_rb = HeapRb::<f32>::new(UI_CAPACITY);
                     let (prod_ui_in, cons_ui_candidate) = ui_rb.split();
                     let built = match fmt {
-                        SampleFormat::F32 => build_input_f32(&dev, cfg, prod_in, prod_ui_in, self.in_error.clone()),
-                        SampleFormat::I16 => build_input_i16(&dev, cfg, prod_in, prod_ui_in, self.in_error.clone()),
+                        SampleFormat::F32 => build_input_f32(&dev, cfg, prod_in, prod_ui_in, self.in_error.clone(), wake_slot.clone()),
+                        SampleFormat::I16 => build_input_i16(&dev, cfg, prod_in, prod_ui_in, self.in_error.clone(), wake_slot.clone()),
                         _ => Err(String::from("неподдерживаемый формат")),
                     };
                     match built {
@@ -693,7 +768,7 @@ impl AudioEngine {
         let err_out = self.out_error.clone();
         let err_mon = self.mon_error.clone();
         let handle = std::thread::spawn(move || {
-            dsp_loop(cons_in, prod_out, prod_mon, prod_ui_out, in_rate, running, shared, meters, err_in, err_out, err_mon);
+            dsp_loop(cons_in, prod_out, prod_mon, prod_ui_out, in_rate, running, shared, meters, err_in, err_out, err_mon, wake_slot.clone());
         });
         self.dsp_handle = Some(handle);
         self.last_error = errors.join("\n");

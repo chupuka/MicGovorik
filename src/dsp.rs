@@ -101,6 +101,7 @@ struct RnDenoise {
     fifo: [f32; RN_FIFO],
     fifo_read: usize,
     fifo_count: usize,
+    started: bool,
     vad: f32,
 }
 
@@ -114,6 +115,7 @@ impl RnDenoise {
             fifo: [0.0; RN_FIFO],
             fifo_read: 0,
             fifo_count: 0,
+            started: false,
             vad: 0.0,
         }
     }
@@ -122,6 +124,7 @@ impl RnDenoise {
         self.in_pos = 0;
         self.fifo_read = 0;
         self.fifo_count = 0;
+        self.started = false;
     }
 
     fn push_fifo(&mut self, v: f32) {
@@ -157,8 +160,12 @@ impl RnDenoise {
                 let wet = self.out_buf[i] / 32767.0;
                 self.push_fifo(dry * (1.0 - m) + wet * m);
             }
+            if !self.started {
+                self.started = true;
+                return 0.0;
+            }
         }
-        if self.fifo_count > 0 { self.pop_fifo() } else { x }
+        if self.fifo_count > 0 { self.pop_fifo() } else { 0.0 }
     }
 }
 
