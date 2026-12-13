@@ -11,8 +11,8 @@ fn main() {
     let (icon_rgba, icon_w, icon_h) = tray::app_icon_rgba();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1280.0, 800.0])
-            .with_min_inner_size([1100.0, 720.0])
+            .with_inner_size([420.0, 580.0])
+            .with_min_inner_size([400.0, 520.0])
             .with_title("MICGOVORIK")
             .with_icon(egui::IconData { rgba: icon_rgba.into(), width: icon_w, height: icon_h })
             .with_decorations(false),
@@ -25,8 +25,8 @@ fn main() {
         Box::new(|cc| {
             let mut style = egui::Style::default();
             style.visuals = egui::Visuals::dark();
-            style.visuals.selection.bg_fill = egui::Color32::from_rgba_unmultiplied(139, 124, 246, 215);
-            style.visuals.selection.stroke = egui::Stroke::new(1.0, egui::Color32::from_rgb(240, 244, 252));
+            style.visuals.selection.bg_fill = egui::Color32::from_rgba_unmultiplied(255, 255, 255, 230);
+            style.visuals.selection.stroke = egui::Stroke::new(1.0, egui::Color32::from_rgb(18, 18, 20));
             style.visuals.hyperlink_color = egui::Color32::from_rgb(167, 155, 250);
             style.visuals.warn_fg_color = egui::Color32::from_rgb(232, 185, 90);
             style.visuals.error_fg_color = egui::Color32::from_rgb(229, 83, 75);

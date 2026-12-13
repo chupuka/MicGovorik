@@ -82,6 +82,12 @@ pub struct Config {
     pub reverb_mix: f32,
     #[serde(default)]
     pub viz_mode: u32,
+    #[serde(default)]
+    pub output_gain_db: f32,
+    #[serde(default)]
+    pub monitor_gain_db: f32,
+    #[serde(default)]
+    pub voice_muted: bool,
 }
 
 impl Default for Config {
@@ -133,6 +139,9 @@ impl Default for Config {
             reverb_damping: 0.5,
             reverb_mix: 0.25,
             viz_mode: 0,
+            output_gain_db: 0.0,
+            monitor_gain_db: 0.0,
+            voice_muted: false,
         }
     }
 }
@@ -170,6 +179,8 @@ impl Config {
         self.reverb_damping = clamp_f(self.reverb_damping, 0.0, 1.0, 0.5);
         self.reverb_mix = clamp_f(self.reverb_mix, 0.0, 1.0, 0.25);
         self.viz_mode = self.viz_mode.min(2);
+        self.output_gain_db = clamp_f(self.output_gain_db, -30.0, 12.0, 0.0);
+        self.monitor_gain_db = clamp_f(self.monitor_gain_db, -30.0, 12.0, 0.0);
         self
     }
 }
@@ -341,6 +352,9 @@ pub struct SharedParams {
     pub reverb_room_size: AtomicU32,
     pub reverb_damping: AtomicU32,
     pub reverb_mix: AtomicU32,
+    pub voice_muted: AtomicBool,
+    pub output_gain_db: AtomicU32,
+    pub monitor_gain_db: AtomicU32,
 }
 
 impl SharedParams {
@@ -388,6 +402,9 @@ impl SharedParams {
             reverb_room_size: AtomicU32::new(0),
             reverb_damping: AtomicU32::new(0),
             reverb_mix: AtomicU32::new(0),
+            voice_muted: AtomicBool::new(false),
+            output_gain_db: AtomicU32::new(0),
+            monitor_gain_db: AtomicU32::new(0),
         };
         shared.apply(config);
         shared
@@ -436,6 +453,21 @@ impl SharedParams {
         store_f32(&self.reverb_room_size, c.reverb_room_size);
         store_f32(&self.reverb_damping, c.reverb_damping);
         store_f32(&self.reverb_mix, c.reverb_mix);
+        self.voice_muted.store(c.voice_muted, Ordering::Relaxed);
+        store_f32(&self.output_gain_db, c.output_gain_db);
+        store_f32(&self.monitor_gain_db, c.monitor_gain_db);
+    }
+
+    pub fn voice_muted(&self) -> bool {
+        self.voice_muted.load(Ordering::Relaxed)
+    }
+
+    pub fn output_gain_db(&self) -> f32 {
+        load_f32(&self.output_gain_db)
+    }
+
+    pub fn monitor_gain_db(&self) -> f32 {
+        load_f32(&self.monitor_gain_db)
     }
 
     pub fn snapshot(&self) -> DspParams {

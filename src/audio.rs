@@ -728,6 +728,22 @@ impl DawCore {
         let voice_monitor = shared.monitor_enabled.load(Ordering::Relaxed);
         let pad_monitor = self.pad_rt.as_ref().map(|c| c.pad_monitor()).unwrap_or(false);
         mix_output_buses(&self.voice_out, &self.pad_bus, voice_monitor, pad_monitor, &mut self.main_mix, &mut self.monitor_mix);
+        if shared.voice_muted() {
+            self.main_mix.fill(0.0);
+        } else {
+            let og = db_to_linear(shared.output_gain_db());
+            if (og - 1.0).abs() > 0.001 {
+                for s in self.main_mix.iter_mut() {
+                    *s *= og;
+                }
+            }
+        }
+        let mg = db_to_linear(shared.monitor_gain_db());
+        if (mg - 1.0).abs() > 0.001 {
+            for s in self.monitor_mix.iter_mut() {
+                *s *= mg;
+            }
+        }
         self.main_limiter.process_block(&mut self.main_mix);
         if main_gated_by_monitor && !voice_monitor {
             self.main_mix.fill(0.0);
