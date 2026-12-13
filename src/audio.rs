@@ -17,10 +17,10 @@ const IN_CAPACITY: usize = 16384;
 const OUT_CAPACITY: usize = 16384;
 const MON_CAPACITY: usize = 4800;
 const UI_CAPACITY: usize = 8192;
-const TARGET_FILL: f64 = 0.5;
-const IN_TARGET_FILL: f64 = 960.0 / 16384.0;
+const TARGET_FILL: f64 = 0.56;
+const IN_TARGET_FILL: f64 = 1920.0 / 16384.0;
 const DAW_BLOCK: usize = 480;
-const STAGE_CAPACITY: usize = 8192;
+const STAGE_CAPACITY: usize = 16384;
 const CALLBACK_CHUNK: usize = 4096;
 const DEVICE_CEILING_DB: f32 = -0.5;
 
@@ -42,35 +42,29 @@ pub fn pick_vbcable_input(outputs: &[String]) -> Option<String> {
 }
 
 pub fn enumerate_devices() -> (Vec<String>, Vec<String>) {
+    fn collect_names(devices: impl Iterator<Item = cpal::Device>) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for d in devices {
+            let name = d.to_string();
+            if !name.is_empty() && !out.contains(&name) {
+                out.push(name);
+            }
+        }
+        out
+    }
     let host = cpal::default_host();
-    let mut inputs: Vec<String> = Vec::new();
-    let mut outputs: Vec<String> = Vec::new();
-    if let Ok(devices) = host.input_devices() {
-        for d in devices {
-            let name = d.to_string();
-            if !name.is_empty() && !inputs.contains(&name) {
-                inputs.push(name);
-            }
-        }
-    }
-    if let Ok(devices) = host.output_devices() {
-        for d in devices {
-            let name = d.to_string();
-            if !name.is_empty() && !outputs.contains(&name) {
-                outputs.push(name);
-            }
-        }
-    }
-    (inputs, outputs)
+    (host.input_devices().map(collect_names).unwrap_or_default(), host.output_devices().map(collect_names).unwrap_or_default())
+}
+
+fn find_named(mut devices: impl Iterator<Item = cpal::Device>, want: &str) -> Option<cpal::Device> {
+    devices.find(|d| d.to_string() == want)
 }
 
 fn find_input_device(host: &cpal::Host, name: Option<&str>) -> Option<cpal::Device> {
     if let Some(want) = name {
         if let Ok(devices) = host.input_devices() {
-            for d in devices {
-                if d.to_string() == want {
-                    return Some(d);
-                }
+            if let Some(d) = find_named(devices, want) {
+                return Some(d);
             }
         }
     }
@@ -79,28 +73,14 @@ fn find_input_device(host: &cpal::Host, name: Option<&str>) -> Option<cpal::Devi
 
 fn find_main_output_device(host: &cpal::Host, name: Option<&str>) -> Option<cpal::Device> {
     let want = name?;
-    if let Ok(devices) = host.output_devices() {
-        for d in devices {
-            if d.to_string() == want {
-                return Some(d);
-            }
-        }
-    }
-    None
+    host.output_devices().ok().and_then(|devices| find_named(devices, want))
 }
 
 fn find_monitor_output_device(host: &cpal::Host, name: Option<&str>) -> Option<cpal::Device> {
-    if let Some(want) = name {
-        if let Ok(devices) = host.output_devices() {
-            for d in devices {
-                if d.to_string() == want {
-                    return Some(d);
-                }
-            }
-        }
-        return None;
+    match name {
+        Some(want) => host.output_devices().ok().and_then(|devices| find_named(devices, want)),
+        None => host.default_output_device(),
     }
-    host.default_output_device()
 }
 
 fn device_key(dev: &cpal::Device) -> Option<String> {
@@ -507,13 +487,20 @@ impl OutputResampler {
                 break;
             }
         }
-        dst[filled..].fill(0.0);
+        let mut last = if filled > 0 { dst[filled - 1] } else { 0.0 };
+        for slot in &mut dst[filled..] {
+            last *= 0.92;
+            *slot = last;
+        }
     }
 
 }
 
-fn build_input_f32(dev: &cpal::Device, cfg: StreamConfig, mut prod: HeapProd<f32>, mut prod_ui: HeapProd<f32>, err_flag: Arc<AtomicBool>, meters: Arc<Meters>) -> Result<cpal::Stream, String> {
+macro_rules! build_input {
+    ($name:ident, $sample:ty, $conv:expr) => {
+fn $name(dev: &cpal::Device, cfg: StreamConfig, mut prod: HeapProd<f32>, mut prod_ui: HeapProd<f32>, err_flag: Arc<AtomicBool>, meters: Arc<Meters>) -> Result<cpal::Stream, String> {
     let channels = cfg.channels.max(1) as usize;
+    let conv = $conv;
     let mut resampler = if cfg.sample_rate == SAMPLE_RATE {
         None
     } else {
@@ -525,7 +512,7 @@ fn build_input_f32(dev: &cpal::Device, cfg: StreamConfig, mut prod: HeapProd<f32
     let mut guard = ProAudioThreadGuard::new();
     let err_data = err_flag.clone();
     let meters_data = meters.clone();
-    dev.build_input_stream::<f32, _, _>(cfg, move |data, _info| {
+    dev.build_input_stream::<$sample, _, _>(cfg, move |data, _info| {
         guard.ensure();
         let frames = data.len() / channels;
         let mut scratch = [0.0f32; 256];
@@ -536,7 +523,7 @@ fn build_input_f32(dev: &cpal::Device, cfg: StreamConfig, mut prod: HeapProd<f32
                 let base = (done + i) * channels;
                 let mut sum = 0.0f32;
                 for c in 0..channels {
-                    sum += data[base + c];
+                    sum += conv(data[base + c]);
                 }
                 scratch[i] = sum / (channels as f32);
             }
@@ -553,50 +540,16 @@ fn build_input_f32(dev: &cpal::Device, cfg: StreamConfig, mut prod: HeapProd<f32
         err_flag.store(true, Ordering::Relaxed);
     }, None).map_err(|e| e.to_string())
 }
-
-fn build_input_i16(dev: &cpal::Device, cfg: StreamConfig, mut prod: HeapProd<f32>, mut prod_ui: HeapProd<f32>, err_flag: Arc<AtomicBool>, meters: Arc<Meters>) -> Result<cpal::Stream, String> {
-    let channels = cfg.channels.max(1) as usize;
-    let mut resampler = if cfg.sample_rate == SAMPLE_RATE {
-        None
-    } else {
-        match InputResampler::new(cfg.sample_rate) {
-            Some(r) => Some(r),
-            None => return Err(String::from("не удалось создать ресемплер входа")),
-        }
     };
-    let mut guard = ProAudioThreadGuard::new();
-    let err_data = err_flag.clone();
-    let meters_data = meters.clone();
-    dev.build_input_stream::<i16, _, _>(cfg, move |data, _info| {
-        guard.ensure();
-        let frames = data.len() / channels;
-        let mut scratch = [0.0f32; 256];
-        let mut done = 0usize;
-        while done < frames {
-            let chunk = (frames - done).min(256);
-            for i in 0..chunk {
-                let base = (done + i) * channels;
-                let mut sum = 0.0f32;
-                for c in 0..channels {
-                    sum += f32::from(data[base + c]) / 32768.0;
-                }
-                scratch[i] = sum / (channels as f32);
-            }
-            if let Some(res) = resampler.as_mut() {
-                res.process(&scratch[..chunk], &mut prod, &err_data);
-            } else if prod.push_slice(&scratch[..chunk]) < chunk {
-                err_data.store(true, Ordering::Relaxed);
-            }
-            let _ = prod_ui.push_slice(&scratch[..chunk]);
-            done += chunk;
-        }
-        meters_data.in_fill_samples.store(prod.occupied_len() as u32, Ordering::Relaxed);
-    }, move |_e| {
-        err_flag.store(true, Ordering::Relaxed);
-    }, None).map_err(|e| e.to_string())
 }
+build_input!(build_input_f32, f32, |s: f32| s);
+build_input!(build_input_i16, i16, |s: i16| f32::from(s) / 32768.0);
 
-fn build_output_f32(dev: &cpal::Device, cfg: StreamConfig, mut cons: HeapCons<f32>, drift_on: Arc<AtomicBool>, err_flag: Arc<AtomicBool>) -> Result<cpal::Stream, String> {
+
+
+macro_rules! build_output {
+    ($name:ident, $sample:ty, $conv:expr) => {
+fn $name(dev: &cpal::Device, cfg: StreamConfig, mut cons: HeapCons<f32>, drift_on: Arc<AtomicBool>, err_flag: Arc<AtomicBool>) -> Result<cpal::Stream, String> {
     let channels = cfg.channels.max(1) as usize;
     let mut state = match OutputResampler::new(cfg.sample_rate) {
         Some(s) => s,
@@ -605,14 +558,15 @@ fn build_output_f32(dev: &cpal::Device, cfg: StreamConfig, mut cons: HeapCons<f3
     let mut tmp: Vec<f32> = vec![0.0; CALLBACK_CHUNK];
     let ceiling = db_to_linear(DEVICE_CEILING_DB);
     let err_data = err_flag.clone();
-    dev.build_output_stream::<f32, _, _>(cfg, move |data, _info| {
+    let conv = $conv;
+    dev.build_output_stream::<$sample, _, _>(cfg, move |data, _info| {
         let frames = data.len() / channels;
         let mut done = 0usize;
         while done < frames {
             let chunk = (frames - done).min(tmp.len());
             state.fill(&mut cons, &mut tmp[..chunk], &drift_on, &err_data);
             for i in 0..chunk {
-                let v = ceiling_sample(tmp[i], ceiling);
+                let v = conv(ceiling_sample(tmp[i], ceiling));
                 let idx = (done + i) * channels;
                 for c in 0..channels {
                     data[idx + c] = v;
@@ -624,35 +578,12 @@ fn build_output_f32(dev: &cpal::Device, cfg: StreamConfig, mut cons: HeapCons<f3
         err_flag.store(true, Ordering::Relaxed);
     }, None).map_err(|e| e.to_string())
 }
-
-fn build_output_i16(dev: &cpal::Device, cfg: StreamConfig, mut cons: HeapCons<f32>, drift_on: Arc<AtomicBool>, err_flag: Arc<AtomicBool>) -> Result<cpal::Stream, String> {
-    let channels = cfg.channels.max(1) as usize;
-    let mut state = match OutputResampler::new(cfg.sample_rate) {
-        Some(s) => s,
-        None => return Err(String::from("не удалось создать ресемплер выхода")),
     };
-    let mut tmp: Vec<f32> = vec![0.0; CALLBACK_CHUNK];
-    let ceiling = db_to_linear(DEVICE_CEILING_DB);
-    let err_data = err_flag.clone();
-    dev.build_output_stream::<i16, _, _>(cfg, move |data, _info| {
-        let frames = data.len() / channels;
-        let mut done = 0usize;
-        while done < frames {
-            let chunk = (frames - done).min(tmp.len());
-            state.fill(&mut cons, &mut tmp[..chunk], &drift_on, &err_data);
-            for i in 0..chunk {
-                let v = (ceiling_sample(tmp[i], ceiling) * 32767.0) as i16;
-                let idx = (done + i) * channels;
-                for c in 0..channels {
-                    data[idx + c] = v;
-                }
-            }
-            done += chunk;
-        }
-    }, move |_e| {
-        err_flag.store(true, Ordering::Relaxed);
-    }, None).map_err(|e| e.to_string())
 }
+build_output!(build_output_f32, f32, |v: f32| v);
+build_output!(build_output_i16, i16, |v: f32| (v * 32767.0) as i16);
+
+
 
 fn build_output_by_fmt(dev: &cpal::Device, cfg: StreamConfig, fmt: SampleFormat, cons: HeapCons<f32>, drift_on: Arc<AtomicBool>, err_flag: Arc<AtomicBool>) -> Result<cpal::Stream, String> {
     match fmt {
@@ -765,13 +696,17 @@ impl DawCore {
     }
 }
 
-fn build_main_output_f32(dev: &cpal::Device, cfg: StreamConfig, mut cons_in: HeapCons<f32>, mut prod_mon: HeapProd<f32>, mut prod_ui: HeapProd<f32>, shared: Arc<SharedParams>, meters: Arc<Meters>, err_flag: Arc<AtomicBool>, monitor_routed: bool, main_gated_by_monitor: bool, mut core: DawCore) -> Result<cpal::Stream, String> {
+macro_rules! build_main_output {
+    ($name:ident, $sample:ty, $conv:expr) => {
+fn $name(dev: &cpal::Device, cfg: StreamConfig, mut cons_in: HeapCons<f32>, mut prod_mon: HeapProd<f32>, mut prod_ui: HeapProd<f32>, shared: Arc<SharedParams>, meters: Arc<Meters>, err_flag: Arc<AtomicBool>, monitor_routed: bool, main_gated_by_monitor: bool, mut core: DawCore) -> Result<cpal::Stream, String> {
     let channels = cfg.channels.max(1) as usize;
     let mut guard = ProAudioThreadGuard::new();
     let ceiling = db_to_linear(DEVICE_CEILING_DB);
     let err_data = err_flag.clone();
+    let conv = $conv;
     let mut tmp = [0.0f32; DAW_BLOCK];
-    dev.build_output_stream::<f32, _, _>(cfg, move |data, _info| {
+    let mut last_v = 0.0f32;
+    dev.build_output_stream::<$sample, _, _>(cfg, move |data, _info| {
         guard.ensure();
         let frames = data.len() / channels;
         let mut filled = 0usize;
@@ -786,6 +721,8 @@ fn build_main_output_f32(dev: &cpal::Device, cfg: StreamConfig, mut cons_in: Hea
             }
             for i in 0..n {
                 let v = ceiling_sample(tmp[i], ceiling);
+                last_v = v;
+                let v = conv(v);
                 let idx = (filled + i) * channels;
                 for c in 0..channels {
                     data[idx + c] = v;
@@ -796,52 +733,20 @@ fn build_main_output_f32(dev: &cpal::Device, cfg: StreamConfig, mut cons_in: Hea
         for i in filled..frames {
             let idx = i * channels;
             for c in 0..channels {
-                data[idx + c] = 0.0;
+                last_v *= 0.92;
+                data[idx + c] = conv(last_v);
             }
         }
     }, move |_e| {
         err_flag.store(true, Ordering::Relaxed);
     }, None).map_err(|e| e.to_string())
 }
+    };
+}
+build_main_output!(build_main_output_f32, f32, |v: f32| v);
+build_main_output!(build_main_output_i16, i16, |v: f32| (v * 32767.0) as i16);
 
-fn build_main_output_i16(dev: &cpal::Device, cfg: StreamConfig, mut cons_in: HeapCons<f32>, mut prod_mon: HeapProd<f32>, mut prod_ui: HeapProd<f32>, shared: Arc<SharedParams>, meters: Arc<Meters>, err_flag: Arc<AtomicBool>, monitor_routed: bool, main_gated_by_monitor: bool, mut core: DawCore) -> Result<cpal::Stream, String> {
-    let channels = cfg.channels.max(1) as usize;
-    let mut guard = ProAudioThreadGuard::new();
-    let ceiling = db_to_linear(DEVICE_CEILING_DB);
-    let err_data = err_flag.clone();
-    let mut tmp = [0.0f32; DAW_BLOCK];
-    dev.build_output_stream::<i16, _, _>(cfg, move |data, _info| {
-        guard.ensure();
-        let frames = data.len() / channels;
-        let mut filled = 0usize;
-        while filled < frames {
-            if !core.out_resampler.can_produce() {
-                core.produce_block(&mut cons_in, &mut prod_mon, &mut prod_ui, &shared, &meters, monitor_routed, main_gated_by_monitor);
-            }
-            let want = (frames - filled).min(tmp.len());
-            let n = core.out_resampler.fill_staged(&mut tmp[..want], &core.drift_on, &err_data);
-            if n == 0 {
-                break;
-            }
-            for i in 0..n {
-                let v = (ceiling_sample(tmp[i], ceiling) * 32767.0) as i16;
-                let idx = (filled + i) * channels;
-                for c in 0..channels {
-                    data[idx + c] = v;
-                }
-            }
-            filled += n;
-        }
-        for i in filled..frames {
-            let idx = i * channels;
-            for c in 0..channels {
-                data[idx + c] = 0;
-            }
-        }
-    }, move |_e| {
-        err_flag.store(true, Ordering::Relaxed);
-    }, None).map_err(|e| e.to_string())
-}
+
 
 fn build_main_output_by_fmt(dev: &cpal::Device, cfg: StreamConfig, fmt: SampleFormat, cons_in: HeapCons<f32>, prod_mon: HeapProd<f32>, prod_ui: HeapProd<f32>, shared: Arc<SharedParams>, meters: Arc<Meters>, err_flag: Arc<AtomicBool>, monitor_routed: bool, main_gated_by_monitor: bool, core: DawCore) -> Result<cpal::Stream, String> {
     match fmt {

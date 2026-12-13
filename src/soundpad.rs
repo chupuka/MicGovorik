@@ -77,6 +77,63 @@ fn clamp_gain_db(v: f32) -> f32 {
     if v.is_finite() { v.clamp(-30.0, 18.0) } else { 0.0 }
 }
 
+fn check_pad(pad: usize) -> Result<(), String> {
+    if pad >= PAD_COUNT { Err(String::from("Неверный номер пэда")) } else { Ok(()) }
+}
+
+fn fnv1a(mut h: u64, bytes: &[u8]) -> u64 {
+    for &b in bytes {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+fn sanitize_stem(text: &str) -> String {
+    let out: String = text.chars().map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).take(40).collect();
+    let out = out.trim_matches('_');
+    if out.is_empty() { String::from("sound") } else { out.to_string() }
+}
+
+pub fn managed_sound_path(source: &Path) -> PathBuf {
+    let dir = crate::state::sounds_dir_path();
+    let mut h = 0xcbf29ce484222325u64;
+    h = fnv1a(h, source.to_string_lossy().as_bytes());
+    if let Ok(meta) = std::fs::metadata(source) {
+        h = fnv1a(h, &meta.len().to_le_bytes());
+    }
+    {
+        use std::io::Read;
+        if let Ok(mut f) = std::fs::File::open(source) {
+            let mut buf = [0u8; 8192];
+            if let Ok(n) = f.read(&mut buf) {
+                h = fnv1a(h, &buf[..n]);
+            }
+        }
+    }
+    let stem = sanitize_stem(source.file_stem().and_then(|s| s.to_str()).unwrap_or("sound"));
+    let ext_raw = source.extension().and_then(|s| s.to_str()).unwrap_or("");
+    let ext: String = ext_raw.chars().filter(|c| c.is_ascii_alphanumeric()).take(8).collect();
+    if ext.is_empty() {
+        dir.join(format!("{h:016x}_{stem}"))
+    } else {
+        dir.join(format!("{h:016x}_{stem}.{ext}"))
+    }
+}
+
+pub fn managed_download_path(name: &str, bytes: &[u8]) -> PathBuf {
+    let dir = crate::state::sounds_dir_path();
+    let mut h = 0xcbf29ce484222325u64;
+    h = fnv1a(h, name.as_bytes());
+    h = fnv1a(h, &(bytes.len() as u64).to_le_bytes());
+    h = fnv1a(h, &bytes[..bytes.len().min(8192)]);
+    dir.join(format!("{h:016x}_{}.mp3", sanitize_stem(name)))
+}
+
+fn in_managed_dir(path: &Path) -> bool {
+    path.parent() == Some(crate::state::sounds_dir_path().as_path())
+}
+
 fn truncate_chars(text: &str, max_chars: usize) -> String {
     text.chars().take(max_chars).collect()
 }
@@ -242,6 +299,7 @@ pub enum RtCommand {
     Play { pad: usize, mode: PlayMode, pad_gen: u64, stop_gen: u64 },
     StopPad { pad: usize, pad_gen: u64 },
     StopAll { stop_gen: u64 },
+    PreviewClip { clip: Arc<Vec<f32>> },
 }
 
 #[derive(Debug)]
@@ -297,13 +355,6 @@ fn resample_to_48k(input: &[f32], in_rate: u32) -> Result<Vec<f32>, String> {
 }
 
 pub fn decode_file(path: &Path) -> Result<DecodedClip, String> {
-    use symphonia::core::audio::SampleBuffer;
-    use symphonia::core::codecs::{DecoderOptions, CODEC_TYPE_NULL};
-    use symphonia::core::errors::Error as SymError;
-    use symphonia::core::formats::FormatOptions;
-    use symphonia::core::io::MediaSourceStream;
-    use symphonia::core::meta::MetadataOptions;
-    use symphonia::core::probe::Hint;
     let meta = std::fs::metadata(path).map_err(|e| format!("Файл недоступен: {} ({e})", path.display()))?;
     if !meta.is_file() {
         return Err(format!("Это не файл: {}", path.display()));
@@ -312,9 +363,33 @@ pub fn decode_file(path: &Path) -> Result<DecodedClip, String> {
         return Err(String::from("Файл слишком большой (макс. 64 МБ)"));
     }
     let file = std::fs::File::open(path).map_err(|e| format!("Файл недоступен: {} ({e})", path.display()))?;
-    let mss = MediaSourceStream::new(Box::new(file), Default::default());
+    let mss = symphonia::core::io::MediaSourceStream::new(Box::new(file), Default::default());
+    let ext = path.extension().and_then(|e| e.to_str()).map(|s| s.to_string());
+    decode_source(mss, ext.as_deref())
+}
+
+pub fn decode_bytes(bytes: Vec<u8>, ext: &str) -> Result<DecodedClip, String> {
+    if bytes.len() as u64 > MAX_FILE_BYTES {
+        return Err(String::from("Файл слишком большой (макс. 64 МБ)"));
+    }
+    if bytes.is_empty() {
+        return Err(String::from("Пустой файл"));
+    }
+    let mss = symphonia::core::io::MediaSourceStream::new(Box::new(std::io::Cursor::new(bytes)), Default::default());
+    decode_source(mss, Some(ext))
+}
+
+fn decode_source(mss: symphonia::core::io::MediaSourceStream, ext: Option<&str>) -> Result<DecodedClip, String> {
+    use symphonia::core::audio::SampleBuffer;
+    use symphonia::core::codecs::{DecoderOptions, CODEC_TYPE_NULL};
+    use symphonia::core::errors::Error as SymError;
+    use symphonia::core::formats::FormatOptions;
+    use symphonia::core::io::MediaSourceStream as MssAlias;
+    use symphonia::core::meta::MetadataOptions;
+    use symphonia::core::probe::Hint;
+    let _ = std::mem::size_of::<MssAlias>();
     let mut hint = Hint::new();
-    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+    if let Some(ext) = ext {
         hint.with_extension(ext);
     }
     let probed = symphonia::default::get_probe().format(&hint, mss, &FormatOptions::default(), &MetadataOptions::default()).map_err(|e| format!("Не удалось распознать аудиофайл: {e}"))?;
@@ -800,7 +875,14 @@ impl PadControl {
 
     pub fn with_path(ctx: Option<egui::Context>, path: PathBuf, enable_hotkeys: bool) -> Arc<Self> {
         let existed = path.exists();
-        let (config, load_error) = load_soundpad_config(&path);
+        let (mut config, load_error) = load_soundpad_config(&path);
+        let _ = crate::state::ensure_sounds_dir();
+        for (i, pad) in config.pads.iter_mut().enumerate() {
+            let broken = pad.path.as_ref().map(|p| !is_builtin_sentinel(p) && !p.exists()).unwrap_or(false);
+            if broken {
+                *pad = default_pad(i);
+            }
+        }
         let (hotkey_tx, hotkey_rx) = mpsc::sync_channel::<u8>(HOTKEY_EVENT_CAP);
         let hotkey_ids: Arc<Mutex<HashMap<u32, u8>>> = Arc::new(Mutex::new(HashMap::new()));
         let hotkey_pressed: Arc<Mutex<HashMap<u32, bool>>> = Arc::new(Mutex::new(HashMap::new()));
@@ -1039,9 +1121,6 @@ impl PadControl {
         }
     }
 
-    pub fn config_snapshot(&self) -> SoundpadConfig {
-        self.inner.lock().unwrap().config.clone()
-    }
 
     pub fn master_gain_db(&self) -> f32 {
         self.inner.lock().unwrap().config.master_gain_db
@@ -1110,8 +1189,14 @@ impl PadControl {
         }
     }
 
-    pub fn active_pads(&self) -> Vec<usize> {
-        (0..PAD_COUNT).filter(|i| self.rt.tel_active[*i].load(Ordering::Relaxed) > 0).collect()
+    pub fn active_mask(&self) -> [bool; PAD_COUNT] {
+        let mut mask = [false; PAD_COUNT];
+        for i in 0..PAD_COUNT { mask[i] = self.rt.tel_active[i].load(Ordering::Relaxed) > 0; }
+        mask
+    }
+
+    pub fn any_active(&self) -> bool {
+        self.rt.tel_active.iter().any(|a| a.load(Ordering::Relaxed) > 0)
     }
 
     pub fn total_active_voices(&self) -> u32 {
@@ -1119,9 +1204,7 @@ impl PadControl {
     }
 
     pub fn set_pad_name(&self, pad: usize, name: &str) -> Result<(), String> {
-        if pad >= PAD_COUNT {
-            return Err(String::from("Неверный номер пэда"));
-        }
+        check_pad(pad)?;
         {
             let mut inner = self.inner.lock().unwrap();
             inner.config.pads[pad].name = truncate_chars(name.trim(), 48);
@@ -1134,9 +1217,7 @@ impl PadControl {
     }
 
     pub fn set_pad_gain_db(&self, pad: usize, db: f32) -> Result<(), String> {
-        if pad >= PAD_COUNT {
-            return Err(String::from("Неверный номер пэда"));
-        }
+        check_pad(pad)?;
         let db = clamp_gain_db(db);
         self.rt.pad_gain_bits[pad].store(db_to_linear(db).to_bits(), Ordering::Relaxed);
         self.inner.lock().unwrap().config.pads[pad].gain_db = db;
@@ -1145,27 +1226,21 @@ impl PadControl {
     }
 
     pub fn set_pad_mode(&self, pad: usize, mode: PlayMode) -> Result<(), String> {
-        if pad >= PAD_COUNT {
-            return Err(String::from("Неверный номер пэда"));
-        }
+        check_pad(pad)?;
         self.inner.lock().unwrap().config.pads[pad].mode = mode;
         self.request_save(true);
         Ok(())
     }
 
     pub fn set_pad_color(&self, pad: usize, color: [u8; 3]) -> Result<(), String> {
-        if pad >= PAD_COUNT {
-            return Err(String::from("Неверный номер пэда"));
-        }
+        check_pad(pad)?;
         self.inner.lock().unwrap().config.pads[pad].color = color;
         self.request_save(true);
         Ok(())
     }
 
     pub fn set_pad_icon(&self, pad: usize, icon: &str) -> Result<(), String> {
-        if pad >= PAD_COUNT {
-            return Err(String::from("Неверный номер пэда"));
-        }
+        check_pad(pad)?;
         self.inner.lock().unwrap().config.pads[pad].icon = truncate_chars(icon.trim(), 4);
         self.request_save(true);
         Ok(())
@@ -1178,6 +1253,7 @@ impl PadControl {
             HotkeyTarget::StopAll => inner.config.stop_hotkey.clone(),
         }
     }
+
 
     pub fn set_hotkey(&self, target: HotkeyTarget, value: Option<String>) -> Result<(), String> {
         let code = target.code();
@@ -1272,10 +1348,28 @@ impl PadControl {
         })
     }
 
-    pub fn import_file(&self, pad: usize, path: PathBuf) -> Result<(), String> {
-        if pad >= PAD_COUNT {
-            return Err(String::from("Неверный номер пэда"));
+    fn copy_to_managed(&self, source: &Path) -> Result<PathBuf, String> {
+        crate::state::ensure_sounds_dir().map_err(|e| format!("Не удалось создать папку sounds: {e}"))?;
+        if in_managed_dir(source) {
+            return Ok(source.to_path_buf());
         }
+        let managed = managed_sound_path(source);
+        std::fs::copy(source, &managed).map_err(|e| format!("Не удалось скопировать звук в папку VoiceDSP\\sounds: {e}"))?;
+        Ok(managed)
+    }
+
+    fn delete_managed_if_unused(&self, old: &Path) {
+        if !in_managed_dir(old) {
+            return;
+        }
+        let used = self.inner.lock().unwrap().config.pads.iter().any(|p| p.path.as_deref() == Some(old));
+        if !used {
+            let _ = std::fs::remove_file(old);
+        }
+    }
+
+    pub fn import_file(&self, pad: usize, path: PathBuf) -> Result<(), String> {
+        check_pad(pad)?;
         let meta = std::fs::metadata(&path).map_err(|e| format!("Файл недоступен: {} ({e})", path.display()))?;
         if !meta.is_file() {
             return Err(format!("Это не файл: {}", path.display()));
@@ -1283,20 +1377,39 @@ impl PadControl {
         if meta.len() > MAX_FILE_BYTES {
             return Err(String::from("Файл слишком большой (макс. 64 МБ)"));
         }
+        let managed = self.copy_to_managed(&path)?;
+        let old_path: Option<PathBuf>;
         let generation = self.import_gen[pad].fetch_add(1, Ordering::Relaxed) + 1;
         {
             let mut inner = self.inner.lock().unwrap();
+            old_path = inner.config.pads[pad].path.clone();
             let cfg = &mut inner.config.pads[pad];
             if cfg.name.is_empty() || cfg.name == format!("Pad {}", pad + 1) {
                 if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
-                    cfg.name = truncate_chars(stem.trim(), 48);
+                    let bare = stem.trim();
+                        let stripped: String = {
+                            let mut it = bare.chars();
+                            let pre: String = it.by_ref().take(16).collect();
+                            if pre.chars().count() == 16 && pre.chars().all(|c| c.is_ascii_hexdigit()) && it.clone().next() == Some('_') {
+                                it.next();
+                                it.collect()
+                            } else {
+                                bare.to_string()
+                            }
+                        };
+                        cfg.name = truncate_chars(&stripped, 48);
                 }
             }
-            cfg.path = Some(path.clone());
+            cfg.path = Some(managed.clone());
             inner.status[pad] = PadStatus::Loading;
         }
         self.request_save(true);
-        match self.enqueue_decode(pad, generation, &path) {
+        if let Some(old) = &old_path {
+            if old != &managed {
+                self.delete_managed_if_unused(old);
+            }
+        }
+        match self.enqueue_decode(pad, generation, &managed) {
             Ok(()) => Ok(()),
             Err(msg) => {
                 self.set_pad_error(pad, msg.clone());
@@ -1318,10 +1431,12 @@ impl PadControl {
     fn apply_builtin(&self, pad: usize, stop_current: bool) {
         let (name, samples) = builtin_sound(pad);
         self.import_gen[pad].fetch_add(1, Ordering::Relaxed);
+        let old_path: Option<PathBuf>;
         let generation = self.rt.pad_gen[pad].fetch_add(1, Ordering::Relaxed) + 1;
         let seconds = samples.len() as f32 / SAMPLE_RATE as f32;
         {
             let mut inner = self.inner.lock().unwrap();
+            old_path = inner.config.pads[pad].path.clone();
             let cfg = &mut inner.config.pads[pad];
             cfg.name = name.to_string();
             cfg.path = Some(PathBuf::from(format!("builtin:{pad}")));
@@ -1341,6 +1456,9 @@ impl PadControl {
         }
         self.enqueue_rt(RtCommand::LoadClip { pad, clip: samples });
         self.request_save(true);
+        if let Some(old) = &old_path {
+            self.delete_managed_if_unused(old);
+        }
     }
 
     pub fn reset_builtins(&self) {
@@ -1389,14 +1507,13 @@ impl PadControl {
     }
 
     pub fn clear_pad(&self, pad: usize) -> Result<(), String> {
-        if pad >= PAD_COUNT {
-            return Err(String::from("Неверный номер пэда"));
-        }
+        check_pad(pad)?;
         self.import_gen[pad].fetch_add(1, Ordering::Relaxed);
+        let old_path: Option<PathBuf>;
         let generation = self.rt.pad_gen[pad].fetch_add(1, Ordering::Relaxed) + 1;
         {
             let mut inner = self.inner.lock().unwrap();
-            inner.config.pads[pad].path = None;
+            old_path = inner.config.pads[pad].path.take();
             inner.clips[pad] = None;
             inner.clip_seconds[pad] = None;
             inner.clip_source[pad] = None;
@@ -1407,6 +1524,9 @@ impl PadControl {
         self.enqueue_rt(RtCommand::StopPad { pad, pad_gen: generation });
         self.enqueue_rt(RtCommand::UnloadClip { pad });
         self.request_save(true);
+        if let Some(old) = &old_path {
+            self.delete_managed_if_unused(old);
+        }
         Ok(())
     }
 
@@ -1442,10 +1562,12 @@ impl PadControl {
         }
     }
 
+    pub fn preview(&self, clip: Arc<Vec<f32>>) {
+        self.enqueue_rt(RtCommand::PreviewClip { clip });
+    }
+
     pub fn play(&self, pad: usize) -> Result<(), String> {
-        if pad >= PAD_COUNT {
-            return Err(String::from("Неверный номер пэда"));
-        }
+        check_pad(pad)?;
         let (mode, ready) = {
             let inner = self.inner.lock().unwrap();
             (inner.config.pads[pad].mode, inner.clips[pad].is_some())
@@ -1802,6 +1924,34 @@ impl PadRenderer {
                 if pad < PAD_COUNT && pad_gen == self.rt.pad_generation(pad) {
                     self.kill_pad_voices(pad);
                 }
+                Ok(())
+            }
+            RtCommand::PreviewClip { clip } => {
+                if clip.is_empty() {
+                    return Ok(());
+                }
+                let pad = PAD_COUNT - 1;
+                self.kill_pad_voices(pad);
+                let mut selected: Option<usize> = None;
+                for (i, voice) in self.voices.iter().enumerate() {
+                    if voice.clip.is_none() {
+                        selected = Some(i);
+                        break;
+                    }
+                }
+                let Some(index) = selected else {
+                    return Ok(());
+                };
+                self.tick += 1;
+                self.voices[index] = Voice {
+                    clip: Some(clip),
+                    pos: 0,
+                    pad,
+                    tick: self.tick,
+                    pad_gen: self.rt.pad_generation(pad),
+                    stop_gen: self.rt.stop_generation(),
+                    finished: false,
+                };
                 Ok(())
             }
             RtCommand::StopAll { stop_gen } => {

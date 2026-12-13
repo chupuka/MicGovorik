@@ -7,7 +7,31 @@ mod state;
 mod tray;
 mod ui;
 
+fn acquire_single_instance() -> bool {
+    unsafe {
+        let name: Vec<u16> = "MicGovorikSingleInstance\0".encode_utf16().collect();
+        let handle = windows_sys::Win32::System::Threading::CreateMutexW(std::ptr::null(), 0, name.as_ptr());
+        if handle.is_null() {
+            return true;
+        }
+        static MUTEX_HANDLE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        MUTEX_HANDLE.store(handle as usize, std::sync::atomic::Ordering::SeqCst);
+        if windows_sys::Win32::Foundation::GetLastError() == windows_sys::Win32::Foundation::ERROR_ALREADY_EXISTS {
+            use std::io::Write;
+            if let Ok(mut stream) = std::net::TcpStream::connect("127.0.0.1:18741") {
+                let _ = stream.write_all(b"SHOW\n");
+                let _ = stream.flush();
+            }
+            return false;
+        }
+    }
+    true
+}
+
 fn main() {
+    if !acquire_single_instance() {
+        std::process::exit(0);
+    }
     let (icon_rgba, icon_w, icon_h) = tray::app_icon_rgba();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -50,6 +74,16 @@ fn main() {
             style.spacing.button_padding = egui::vec2(10.0, 5.0);
             cc.egui_ctx.options_mut(|o| o.warn_on_id_clash = false);
             cc.egui_ctx.set_style_of(egui::Theme::Dark, style);
+            let mut fonts = egui::FontDefinitions::default();
+            for (name, file, proportional) in [("segoe", "segoeui.ttf", true), ("segoe_bold", "segoeuib.ttf", false)] {
+                if let Ok(bytes) = std::fs::read(format!("C:\\Windows\\Fonts\\{file}")) {
+                    fonts.font_data.insert(String::from(name), std::sync::Arc::new(egui::FontData::from_owned(bytes)));
+                    if proportional {
+                        fonts.families.entry(egui::FontFamily::Proportional).or_default().insert(0, String::from(name));
+                    }
+                }
+            }
+            cc.egui_ctx.set_fonts(fonts);
             Ok(Box::new(ui::VoiceApp::new(cc)))
         }),
     );

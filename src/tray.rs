@@ -35,6 +35,8 @@ fn inside_glyph(u: f32, v: f32) -> bool {
 }
 
 pub fn app_icon_rgba() -> (Vec<u8>, u32, u32) {
+    static CACHE: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+    let data = CACHE.get_or_init(|| {
     let size = 256usize;
     let subs = 3usize;
     let mut data = vec![0u8; size * size * 4];
@@ -73,7 +75,9 @@ pub fn app_icon_rgba() -> (Vec<u8>, u32, u32) {
             data[idx + 3] = (bg_c * 255.0) as u8;
         }
     }
-    (data, size as u32, size as u32)
+        data
+    }).clone();
+    (data, 256, 256)
 }
 
 pub struct TrayController {
@@ -84,7 +88,7 @@ pub struct TrayController {
 impl TrayController {
     pub fn new(preset_names: &[String]) -> Option<Self> {
         let menu = Menu::new();
-        let open_item = MenuItem::with_id("open", "Открыть VoiceDSP", true, None);
+        let open_item = MenuItem::with_id("open", "Развернуть", true, None);
         let bypass_item = MenuItem::with_id("bypass", "Bypass голосового DSP: выкл", true, None);
         menu.append(&open_item).ok()?;
         menu.append(&bypass_item).ok()?;

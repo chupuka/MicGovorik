@@ -142,11 +142,12 @@ struct Gate {
     env: f32,
     gain: f32,
     open: bool,
+    hold: u32,
 }
 
 impl Gate {
     fn new() -> Self {
-        Self { env: 0.0, gain: 1.0, open: false }
+        Self { env: 0.0, gain: 1.0, open: false, hold: 0 }
     }
 
     fn process(&mut self, x: f32, enabled: bool, thr_lin: f32, atk_c: f32, rel_c: f32) -> f32 {
@@ -156,9 +157,17 @@ impl Gate {
         if !enabled {
             self.gain = 1.0;
             self.open = false;
+            self.hold = 0;
             return x;
         }
-        self.open = self.env >= thr_lin;
+        if self.env >= thr_lin {
+            self.open = true;
+            self.hold = 8640;
+        } else if self.hold > 0 {
+            self.hold -= 1;
+        } else {
+            self.open = false;
+        }
         let target = if self.open { 1.0 } else { 0.0 };
         let gc = if target > self.gain { atk_c } else { rel_c };
         self.gain = gc * self.gain + (1.0 - gc) * target;
@@ -549,11 +558,6 @@ impl BrickwallLimiter {
     }
 }
 
-impl Default for BrickwallLimiter {
-    fn default() -> Self {
-        Self::new()
-    }
-}
 
 pub struct Processor {
     rn: RnDenoise,
@@ -597,6 +601,7 @@ impl Processor {
             self.rn.reset();
             self.rn.vad = 0.0;
             self.gate.open = false;
+            self.gate.hold = 0;
             self.comp.gr_db = 0.0;
             self.agc.env = 0.0;
             self.agc.gain_db = 0.0;
@@ -614,7 +619,7 @@ impl Processor {
         let in_gain = db_to_linear(p.input_gain_db);
         let thr_lin = db_to_linear(p.gate_threshold_db);
         let gate_atk = time_coeff(p.gate_attack_ms);
-        let gate_rel = time_coeff(p.gate_release_ms);
+        let gate_rel = time_coeff(p.gate_release_ms.max(120.0));
         let comp_atk = time_coeff(p.comp_attack_ms);
         let comp_rel = time_coeff(p.comp_release_ms);
         let makeup = db_to_linear(p.comp_makeup_db);
@@ -672,11 +677,6 @@ impl Processor {
 
 }
 
-impl Default for Processor {
-    fn default() -> Self {
-        Self::new()
-    }
-}
 
 #[cfg(test)]
 mod tests {
