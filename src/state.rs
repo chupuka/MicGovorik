@@ -4,6 +4,10 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 pub const SAMPLE_RATE: u32 = 48000;
 
+fn default_agc_target_db() -> f32 {
+    -14.0
+}
+
 pub fn db_to_linear(db: f32) -> f32 {
     10.0f32.powf(db / 20.0)
 }
@@ -24,6 +28,10 @@ pub struct Config {
     pub noise_mix: f32,
     pub hp_enabled: bool,
     pub hp_freq: f32,
+    #[serde(default)]
+    pub agc_enabled: bool,
+    #[serde(default = "default_agc_target_db")]
+    pub agc_target_db: f32,
     pub low_shelf_enabled: bool,
     pub low_shelf_gain_db: f32,
     pub mid_enabled: bool,
@@ -86,14 +94,16 @@ impl Default for Config {
             bypass: false,
             input_gain_db: 0.0,
             noise_enabled: true,
-            noise_mix: 1.0,
+            noise_mix: 0.9,
             hp_enabled: true,
-            hp_freq: 80.0,
+            hp_freq: 85.0,
+            agc_enabled: true,
+            agc_target_db: -14.0,
             low_shelf_enabled: true,
             low_shelf_gain_db: 0.0,
             mid_enabled: true,
-            mid_freq: 1000.0,
-            mid_gain_db: 0.0,
+            mid_freq: 4500.0,
+            mid_gain_db: 2.5,
             mid_q: 1.0,
             high_shelf_enabled: true,
             high_shelf_gain_db: 0.0,
@@ -103,7 +113,7 @@ impl Default for Config {
             gate_release_ms: 150.0,
             comp_enabled: true,
             comp_threshold_db: -18.0,
-            comp_ratio: 4.0,
+            comp_ratio: 3.0,
             comp_attack_ms: 10.0,
             comp_release_ms: 150.0,
             comp_makeup_db: 0.0,
@@ -133,9 +143,10 @@ fn clamp_f(v: f32, lo: f32, hi: f32, def: f32) -> f32 {
 
 impl Config {
     pub fn sanitized(mut self) -> Self {
-        self.input_gain_db = clamp_f(self.input_gain_db, -12.0, 24.0, 0.0);
+        self.input_gain_db = clamp_f(self.input_gain_db, -12.0, 36.0, 0.0);
         self.noise_mix = clamp_f(self.noise_mix, 0.0, 1.0, 1.0);
         self.hp_freq = clamp_f(self.hp_freq, 40.0, 160.0, 80.0);
+        self.agc_target_db = clamp_f(self.agc_target_db, -24.0, -6.0, -14.0);
         self.low_shelf_gain_db = clamp_f(self.low_shelf_gain_db, -15.0, 15.0, 0.0);
         self.mid_freq = clamp_f(self.mid_freq, 400.0, 2500.0, 1000.0);
         self.mid_gain_db = clamp_f(self.mid_gain_db, -15.0, 15.0, 0.0);
@@ -224,6 +235,8 @@ pub struct DspParams {
     pub comp_attack_ms: f32,
     pub comp_release_ms: f32,
     pub comp_makeup_db: f32,
+    pub agc_enabled: bool,
+    pub agc_target_db: f32,
     pub pitch_enabled: bool,
     pub pitch_semitones: f32,
     pub pitch_mix: f32,
@@ -281,6 +294,8 @@ pub struct SharedParams {
     pub comp_attack_ms: AtomicU32,
     pub comp_release_ms: AtomicU32,
     pub comp_makeup_db: AtomicU32,
+    pub agc_enabled: AtomicBool,
+    pub agc_target_db: AtomicU32,
     pub pitch_semitones: AtomicU32,
     pub pitch_mix: AtomicU32,
     pub saturation_drive: AtomicU32,
@@ -326,6 +341,8 @@ impl SharedParams {
             comp_attack_ms: AtomicU32::new(0),
             comp_release_ms: AtomicU32::new(0),
             comp_makeup_db: AtomicU32::new(0),
+            agc_enabled: AtomicBool::new(false),
+            agc_target_db: AtomicU32::new(0),
             pitch_semitones: AtomicU32::new(0),
             pitch_mix: AtomicU32::new(0),
             saturation_drive: AtomicU32::new(0),
@@ -350,6 +367,7 @@ impl SharedParams {
         self.high_shelf_enabled.store(c.high_shelf_enabled, Ordering::Relaxed);
         self.gate_enabled.store(c.gate_enabled, Ordering::Relaxed);
         self.comp_enabled.store(c.comp_enabled, Ordering::Relaxed);
+        self.agc_enabled.store(c.agc_enabled, Ordering::Relaxed);
         self.pitch_enabled.store(c.pitch_enabled, Ordering::Relaxed);
         self.saturation_enabled.store(c.saturation_enabled, Ordering::Relaxed);
         self.radio_enabled.store(c.radio_enabled, Ordering::Relaxed);
@@ -372,6 +390,7 @@ impl SharedParams {
         store_f32(&self.comp_attack_ms, c.comp_attack_ms);
         store_f32(&self.comp_release_ms, c.comp_release_ms);
         store_f32(&self.comp_makeup_db, c.comp_makeup_db);
+        store_f32(&self.agc_target_db, c.agc_target_db);
         store_f32(&self.pitch_semitones, c.pitch_semitones);
         store_f32(&self.pitch_mix, c.pitch_mix);
         store_f32(&self.saturation_drive, c.saturation_drive);
@@ -409,6 +428,8 @@ impl SharedParams {
             comp_attack_ms: load_f32(&self.comp_attack_ms),
             comp_release_ms: load_f32(&self.comp_release_ms),
             comp_makeup_db: load_f32(&self.comp_makeup_db),
+            agc_enabled: self.agc_enabled.load(Ordering::Relaxed),
+            agc_target_db: load_f32(&self.agc_target_db),
             pitch_enabled: self.pitch_enabled.load(Ordering::Relaxed),
             pitch_semitones: load_f32(&self.pitch_semitones),
             pitch_mix: load_f32(&self.pitch_mix),
@@ -432,6 +453,7 @@ pub struct Meters {
     pub input_peak: AtomicU32,
     pub output_peak: AtomicU32,
     pub gain_reduction_db: AtomicU32,
+    pub agc_gain_db: AtomicU32,
     pub noise_vad: AtomicU32,
     pub gate_open: AtomicBool,
 }
@@ -442,6 +464,7 @@ impl Meters {
             input_peak: AtomicU32::new(0),
             output_peak: AtomicU32::new(0),
             gain_reduction_db: AtomicU32::new(0),
+            agc_gain_db: AtomicU32::new(0),
             noise_vad: AtomicU32::new(0),
             gate_open: AtomicBool::new(false),
         }
@@ -457,6 +480,10 @@ impl Meters {
 
     pub fn gain_reduction_db(&self) -> f32 {
         load_f32(&self.gain_reduction_db)
+    }
+
+    pub fn agc_gain_db(&self) -> f32 {
+        load_f32(&self.agc_gain_db)
     }
 
     pub fn noise_vad(&self) -> f32 {
@@ -494,111 +521,170 @@ pub fn save_user_presets(presets: &[UserPreset]) -> std::io::Result<()> {
 }
 
 pub fn factory_presets() -> Vec<(&'static str, Config)> {
+    let mut far_mic = Config::default();
+    far_mic.noise_mix = 0.9;
+    far_mic.hp_freq = 85.0;
+    far_mic.agc_enabled = true;
+    far_mic.agc_target_db = -14.0;
+    far_mic.mid_freq = 4500.0;
+    far_mic.mid_gain_db = 2.5;
+    far_mic.comp_threshold_db = -18.0;
+    far_mic.comp_ratio = 3.0;
+    far_mic.comp_attack_ms = 10.0;
+    far_mic.comp_release_ms = 150.0;
+    far_mic.comp_makeup_db = 0.0;
     let mut discord = Config::default();
-    discord.noise_enabled = true;
-    discord.noise_mix = 1.0;
-    discord.hp_enabled = true;
+    discord.noise_mix = 0.85;
     discord.hp_freq = 80.0;
-    discord.comp_enabled = true;
-    discord.comp_threshold_db = -18.0;
-    discord.comp_ratio = 3.0;
-    discord.comp_attack_ms = 10.0;
-    discord.comp_release_ms = 150.0;
-    discord.comp_makeup_db = 0.0;
-    let mut podcast = Config::default();
-    podcast.noise_enabled = true;
-    podcast.noise_mix = 0.9;
-    podcast.hp_enabled = true;
-    podcast.hp_freq = 60.0;
-    podcast.low_shelf_gain_db = 4.0;
-    podcast.mid_freq = 2400.0;
-    podcast.mid_gain_db = 3.0;
-    podcast.high_shelf_gain_db = 3.0;
-    podcast.saturation_enabled = true;
-    podcast.saturation_drive = 0.35;
-    podcast.saturation_mix = 0.6;
-    podcast.comp_threshold_db = -20.0;
-    podcast.comp_ratio = 5.0;
-    podcast.comp_attack_ms = 5.0;
-    podcast.comp_release_ms = 180.0;
-    podcast.comp_makeup_db = 4.0;
-    podcast.gate_threshold_db = -48.0;
-    let mut warm_bass = Config::default();
-    warm_bass.noise_enabled = true;
-    warm_bass.noise_mix = 0.9;
-    warm_bass.hp_enabled = true;
-    warm_bass.hp_freq = 50.0;
-    warm_bass.low_shelf_gain_db = 6.0;
-    warm_bass.mid_freq = 400.0;
-    warm_bass.mid_gain_db = -2.0;
-    warm_bass.high_shelf_gain_db = -2.0;
-    warm_bass.pitch_enabled = true;
-    warm_bass.pitch_semitones = -1.5;
-    warm_bass.pitch_mix = 0.35;
-    warm_bass.saturation_enabled = true;
-    warm_bass.saturation_drive = 0.45;
-    warm_bass.saturation_mix = 0.7;
-    warm_bass.comp_threshold_db = -16.0;
-    warm_bass.comp_ratio = 3.0;
-    warm_bass.comp_makeup_db = 3.0;
-    let mut radio = Config::default();
-    radio.noise_enabled = true;
-    radio.noise_mix = 0.85;
-    radio.hp_enabled = true;
-    radio.hp_freq = 100.0;
-    radio.gate_threshold_db = -42.0;
-    radio.gate_attack_ms = 5.0;
-    radio.gate_release_ms = 200.0;
-    radio.radio_enabled = true;
-    radio.radio_drive = 0.7;
-    radio.radio_mix = 0.85;
-    radio.radio_noise = true;
-    radio.radio_roger = true;
-    radio.saturation_enabled = false;
-    radio.comp_threshold_db = -14.0;
-    radio.comp_ratio = 6.0;
-    radio.comp_attack_ms = 3.0;
-    radio.comp_release_ms = 120.0;
-    radio.comp_makeup_db = 6.0;
+    discord.agc_enabled = false;
+    discord.mid_freq = 1000.0;
+    discord.mid_gain_db = 0.0;
+    discord.comp_ratio = 2.5;
+    let mut announcer = Config::default();
+    announcer.noise_mix = 0.8;
+    announcer.hp_freq = 75.0;
+    announcer.agc_enabled = false;
+    announcer.low_shelf_gain_db = 3.5;
+    announcer.mid_freq = 3200.0;
+    announcer.mid_gain_db = 3.0;
+    announcer.high_shelf_gain_db = 2.0;
+    announcer.saturation_enabled = true;
+    announcer.saturation_drive = 0.2;
+    announcer.saturation_mix = 0.25;
+    announcer.comp_threshold_db = -18.0;
+    announcer.comp_ratio = 4.0;
+    announcer.comp_attack_ms = 8.0;
+    announcer.comp_release_ms = 180.0;
+    announcer.comp_makeup_db = 3.0;
+    let mut whisper = Config::default();
+    whisper.input_gain_db = 12.0;
+    whisper.noise_mix = 0.95;
+    whisper.hp_freq = 80.0;
+    whisper.agc_enabled = true;
+    whisper.agc_target_db = -12.0;
+    whisper.mid_freq = 1000.0;
+    whisper.mid_gain_db = 0.0;
+    whisper.gate_threshold_db = -55.0;
+    whisper.comp_threshold_db = -22.0;
+    whisper.comp_ratio = 5.0;
+    whisper.comp_attack_ms = 10.0;
+    whisper.comp_release_ms = 200.0;
+    whisper.comp_makeup_db = 0.0;
+    let mut gaming = Config::default();
+    gaming.noise_mix = 0.85;
+    gaming.hp_freq = 80.0;
+    gaming.agc_enabled = true;
+    gaming.agc_target_db = -15.0;
+    gaming.mid_freq = 1000.0;
+    gaming.mid_gain_db = 0.0;
+    gaming.comp_threshold_db = -16.0;
+    gaming.comp_ratio = 8.0;
+    gaming.comp_attack_ms = 2.0;
+    gaming.comp_release_ms = 120.0;
+    gaming.comp_makeup_db = 2.0;
+    let mut baritone = Config::default();
+    baritone.noise_mix = 0.85;
+    baritone.hp_freq = 70.0;
+    baritone.agc_enabled = false;
+    baritone.pitch_enabled = true;
+    baritone.pitch_semitones = -1.8;
+    baritone.pitch_mix = 0.45;
+    baritone.low_shelf_gain_db = 4.5;
+    baritone.mid_freq = 1000.0;
+    baritone.mid_gain_db = 0.0;
+    baritone.saturation_enabled = true;
+    baritone.saturation_drive = 0.3;
+    baritone.saturation_mix = 0.5;
+    baritone.comp_threshold_db = -18.0;
+    baritone.comp_ratio = 4.0;
+    baritone.comp_attack_ms = 8.0;
+    baritone.comp_release_ms = 180.0;
+    baritone.comp_makeup_db = 2.0;
+    let mut radio_tac = Config::default();
+    radio_tac.noise_mix = 0.85;
+    radio_tac.hp_freq = 100.0;
+    radio_tac.agc_enabled = false;
+    radio_tac.mid_freq = 1000.0;
+    radio_tac.mid_gain_db = 0.0;
+    radio_tac.gate_threshold_db = -42.0;
+    radio_tac.gate_attack_ms = 5.0;
+    radio_tac.gate_release_ms = 200.0;
+    radio_tac.radio_enabled = true;
+    radio_tac.radio_drive = 0.65;
+    radio_tac.radio_mix = 0.9;
+    radio_tac.radio_noise = true;
+    radio_tac.radio_roger = true;
+    radio_tac.comp_threshold_db = -14.0;
+    radio_tac.comp_ratio = 6.0;
+    radio_tac.comp_attack_ms = 3.0;
+    radio_tac.comp_release_ms = 120.0;
+    radio_tac.comp_makeup_db = 6.0;
+    let mut megaphone = Config::default();
+    megaphone.noise_mix = 0.85;
+    megaphone.hp_freq = 160.0;
+    megaphone.agc_enabled = false;
+    megaphone.mid_freq = 1000.0;
+    megaphone.mid_gain_db = 0.0;
+    megaphone.radio_enabled = true;
+    megaphone.radio_drive = 0.4;
+    megaphone.radio_mix = 1.0;
+    megaphone.radio_noise = false;
+    megaphone.radio_roger = false;
+    megaphone.comp_threshold_db = -16.0;
+    megaphone.comp_ratio = 5.0;
+    megaphone.comp_attack_ms = 5.0;
+    megaphone.comp_release_ms = 150.0;
+    megaphone.comp_makeup_db = 3.0;
     let mut demon = Config::default();
-    demon.noise_enabled = true;
     demon.noise_mix = 0.9;
-    demon.hp_enabled = true;
     demon.hp_freq = 70.0;
-    demon.low_shelf_gain_db = 3.0;
-    demon.high_shelf_gain_db = -4.0;
+    demon.agc_enabled = false;
     demon.pitch_enabled = true;
-    demon.pitch_semitones = -4.5;
+    demon.pitch_semitones = -5.0;
     demon.pitch_mix = 1.0;
+    demon.low_shelf_gain_db = 3.0;
+    demon.mid_freq = 1000.0;
+    demon.mid_gain_db = 0.0;
+    demon.high_shelf_gain_db = -4.0;
     demon.saturation_enabled = true;
-    demon.saturation_drive = 0.55;
-    demon.saturation_mix = 0.8;
+    demon.saturation_drive = 0.45;
+    demon.saturation_mix = 0.7;
     demon.reverb_enabled = true;
-    demon.reverb_room_size = 0.65;
+    demon.reverb_room_size = 0.55;
     demon.reverb_damping = 0.6;
-    demon.reverb_mix = 0.18;
+    demon.reverb_mix = 0.25;
     demon.comp_threshold_db = -18.0;
     demon.comp_ratio = 4.0;
+    demon.comp_attack_ms = 10.0;
+    demon.comp_release_ms = 150.0;
     demon.comp_makeup_db = 2.0;
-    let mut anime = Config::default();
-    anime.noise_enabled = true;
-    anime.noise_mix = 0.9;
-    anime.hp_enabled = true;
-    anime.hp_freq = 90.0;
-    anime.high_shelf_gain_db = 5.0;
-    anime.pitch_enabled = true;
-    anime.pitch_semitones = 5.0;
-    anime.pitch_mix = 1.0;
-    anime.comp_threshold_db = -20.0;
-    anime.comp_ratio = 2.5;
-    anime.comp_makeup_db = 2.0;
+    let mut helium = Config::default();
+    helium.noise_mix = 0.9;
+    helium.hp_freq = 90.0;
+    helium.agc_enabled = false;
+    helium.pitch_enabled = true;
+    helium.pitch_semitones = 5.5;
+    helium.pitch_mix = 1.0;
+    helium.low_shelf_gain_db = 0.0;
+    helium.mid_freq = 1000.0;
+    helium.mid_gain_db = 0.0;
+    helium.high_shelf_gain_db = 4.0;
+    helium.comp_threshold_db = -20.0;
+    helium.comp_ratio = 2.5;
+    helium.comp_attack_ms = 10.0;
+    helium.comp_release_ms = 150.0;
+    helium.comp_makeup_db = 2.0;
     let mut presets = vec![
+        ("Дальний микрофон (Auto)", far_mic),
         ("Чистый Discord", discord),
-        ("Подкаст / Диктор", podcast),
-        ("Тёплый бас", warm_bass),
-        ("Рация / Тактический", radio),
-        ("Демон / Низкий голос", demon),
-        ("Аниме / Гелий", anime),
+        ("Студийный диктор", announcer),
+        ("Ночной шёпот", whisper),
+        ("Без перегрузов (Гейминг)", gaming),
+        ("Радиоведущий / Баритон", baritone),
+        ("Тактическая рация", radio_tac),
+        ("Мегафон / Телефон", megaphone),
+        ("Демон / Босс", demon),
+        ("Гелий / Высокий голос", helium),
     ];
     for (_, cfg) in &mut presets {
         if !cfg.pitch_enabled {

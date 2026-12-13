@@ -84,8 +84,11 @@ impl EqState {
         self.high.update(BandKind::HighShelf, p.high_shelf_enabled, 6000.0, p.high_shelf_gain_db, Q_BUTTERWORTH_F32);
     }
 
-    fn process(&mut self, mut x: f32) -> f32 {
-        x = self.hp.filter.run(x);
+    fn process_hp(&mut self, x: f32) -> f32 {
+        self.hp.filter.run(x)
+    }
+
+    fn process_bands(&mut self, mut x: f32) -> f32 {
         x = self.low.filter.run(x);
         x = self.mid.filter.run(x);
         x = self.high.filter.run(x);
@@ -508,9 +511,39 @@ fn time_coeff(ms: f32) -> f32 {
     (-1.0 / samples).exp()
 }
 
+struct Agc {
+    env: f32,
+    gain_db: f32,
+}
+
+impl Agc {
+    fn new() -> Self {
+        Self { env: 0.0, gain_db: 0.0 }
+    }
+
+    fn process(&mut self, x: f32, enabled: bool, target_db: f32, vad: f32, noise_floor_lin: f32, env_atk_c: f32, env_rel_c: f32, atk_c: f32, rel_c: f32) -> f32 {
+        let a = x.abs();
+        let dc = if a > self.env { env_atk_c } else { env_rel_c };
+        self.env = dc * self.env + (1.0 - dc) * a;
+        if !enabled {
+            self.gain_db = 0.0;
+            return x;
+        }
+        let speech = vad > 0.35 || self.env > noise_floor_lin;
+        if speech {
+            let level_db = linear_to_db(self.env.max(1.0e-9));
+            let desired = (target_db - level_db).clamp(-12.0, 24.0);
+            let c = if desired > self.gain_db { atk_c } else { rel_c };
+            self.gain_db = c * self.gain_db + (1.0 - c) * desired;
+        }
+        x * db_to_linear(self.gain_db)
+    }
+}
+
 pub struct Processor {
     rn: RnDenoise,
     eq: EqState,
+    agc: Agc,
     gate: Gate,
     comp: Compressor,
     pitch: PitchShifter,
@@ -527,6 +560,7 @@ impl Processor {
         Self {
             rn: RnDenoise::new(),
             eq: EqState::new(),
+            agc: Agc::new(),
             gate: Gate::new(),
             comp: Compressor::new(),
             pitch: PitchShifter::new(),
@@ -553,11 +587,14 @@ impl Processor {
             self.rn.vad = 0.0;
             self.gate.open = false;
             self.comp.gr_db = 0.0;
+            self.agc.env = 0.0;
+            self.agc.gain_db = 0.0;
             self.prev_gate_open = false;
             self.lim_gain = 1.0;
             meters.input_peak.store(in_peak.to_bits(), Ordering::Relaxed);
             meters.output_peak.store(out_peak.to_bits(), Ordering::Relaxed);
             meters.gain_reduction_db.store(0.0f32.to_bits(), Ordering::Relaxed);
+            meters.agc_gain_db.store(0.0f32.to_bits(), Ordering::Relaxed);
             meters.noise_vad.store(0.0f32.to_bits(), Ordering::Relaxed);
             meters.gate_open.store(false, Ordering::Relaxed);
             return;
@@ -572,11 +609,18 @@ impl Processor {
         let makeup = db_to_linear(p.comp_makeup_db);
         let lim_atk = time_coeff(0.5);
         let lim_rel = time_coeff(40.0);
+        let agc_env_atk = time_coeff(5.0);
+        let agc_env_rel = time_coeff(120.0);
+        let agc_atk = time_coeff(30.0);
+        let agc_rel = time_coeff(800.0);
         for &raw in input {
             in_peak = in_peak.max(raw.abs());
             let mut x = raw * in_gain;
             x = self.rn.process(x, p.noise_enabled, p.noise_mix);
-            x = self.eq.process(x);
+            x = self.eq.process_hp(x);
+            let vad_now = self.rn.vad;
+            x = self.agc.process(x, p.agc_enabled, p.agc_target_db, vad_now, thr_lin, agc_env_atk, agc_env_rel, agc_atk, agc_rel);
+            x = self.eq.process_bands(x);
             x = self.gate.process(x, p.gate_enabled, thr_lin, gate_atk, gate_rel);
             let now_open = self.gate.open;
             if self.prev_gate_open && !now_open && p.radio_enabled && p.radio_roger {
@@ -600,6 +644,7 @@ impl Processor {
         meters.input_peak.store(in_peak.to_bits(), Ordering::Relaxed);
         meters.output_peak.store(out_peak.to_bits(), Ordering::Relaxed);
         meters.gain_reduction_db.store(self.comp.gr_db.to_bits(), Ordering::Relaxed);
+        meters.agc_gain_db.store(self.agc.gain_db.to_bits(), Ordering::Relaxed);
         meters.noise_vad.store(self.rn.vad.to_bits(), Ordering::Relaxed);
         meters.gate_open.store(self.gate.open, Ordering::Relaxed);
     }

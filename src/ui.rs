@@ -17,6 +17,7 @@ pub struct VoiceApp {
     vu_in_db: f32,
     vu_out_db: f32,
     gr_display_db: f32,
+    agc_display_db: f32,
     gate_lamp: bool,
     vad_level: f32,
     wave_in: Vec<f32>,
@@ -73,18 +74,21 @@ fn track_slider(ui: &mut egui::Ui, id: &str, value: &mut f32, range: std::ops::R
             } else if resp.clicked() || resp.dragged() {
                 if let Some(pos) = resp.interact_pointer_pos() {
                     let frac = ((pos.x - track_rect.left()) / track_rect.width()).clamp(0.0, 1.0);
-                    let new_v = min + frac * span;
+                    let raw_v = min + frac * span;
+                    let fine = ui.ctx().input(|i| i.modifiers.shift);
+                    let new_v = if fine { (*value + (raw_v - *value) * 0.2).clamp(min, max) } else { raw_v };
                     if new_v != *value {
                         *value = new_v;
                         changed = true;
                     }
                 }
             }
-            if resp.hovered() {
+            if resp.hovered() && ui.ctx().input(|i| i.modifiers.ctrl) {
                 let scroll_y = ui.ctx().input(|i| i.smooth_scroll_delta.y);
                 if scroll_y.abs() > 0.001 {
                     let dir = if scroll_y > 0.0 { 1.0 } else { -1.0 };
-                    let new_v = (*value + span * 0.02 * dir).clamp(min, max);
+                    let fine_step = if ui.ctx().input(|i| i.modifiers.shift) { 0.2 } else { 1.0 };
+                    let new_v = (*value + span * 0.02 * dir * fine_step).clamp(min, max);
                     if new_v != *value {
                         *value = new_v;
                         changed = true;
@@ -154,8 +158,11 @@ fn module_switch(ui: &mut egui::Ui, value: &mut bool) -> bool {
     }
     let anim = ui.ctx().animate_bool(resp.id, *value);
     let painter = ui.painter();
-    painter.rect_filled(rect, 4.0, mixc(egui::Color32::from_rgb(30, 34, 48), egui::Color32::from_rgb(56, 189, 248), anim));
-    painter.rect_stroke(rect, 4.0, egui::Stroke::new(1.0, egui::Color32::from_rgba_unmultiplied(255, 255, 255, 40)), egui::StrokeKind::Inside);
+    if anim > 0.02 {
+        painter.rect_filled(rect.expand(2.0), 6.0, egui::Color32::from_rgba_unmultiplied(56, 189, 248, (70.0 * anim) as u8));
+    }
+    painter.rect_filled(rect, 4.0, mixc(egui::Color32::from_rgb(30, 36, 54), egui::Color32::from_rgb(56, 189, 248), anim));
+    painter.rect_stroke(rect, 4.0, egui::Stroke::new(1.0, mixc(egui::Color32::from_rgb(51, 65, 85), egui::Color32::from_rgb(56, 189, 248), anim)), egui::StrokeKind::Inside);
     let knob_x = rect.left() + 3.0 + anim * (rect.width() - 18.0);
     let knob = egui::Rect::from_min_size(egui::pos2(knob_x, rect.center().y - 6.0), egui::vec2(12.0, 12.0));
     painter.rect_filled(knob, 3.0, egui::Color32::from_rgb(248, 250, 252));
@@ -288,11 +295,11 @@ fn lamp(ui: &mut egui::Ui, on: bool, label: &str, on_color: egui::Color32) {
     });
 }
 
-fn draw_series(painter: &egui::Painter, rect: egui::Rect, data: &[f32], color: egui::Color32, width: f32) {
+fn draw_mirrored(painter: &egui::Painter, rect: egui::Rect, data: &[f32], c_center: egui::Color32, c_edge: egui::Color32, alpha: u8) {
     if data.is_empty() {
         return;
     }
-    let cols = rect.width() as usize;
+    let cols = (rect.width() / 2.0) as usize;
     if cols == 0 {
         return;
     }
@@ -305,18 +312,29 @@ fn draw_series(painter: &egui::Painter, rect: egui::Rect, data: &[f32], color: e
         if start >= data.len() {
             break;
         }
-        let mut lo = f32::MAX;
-        let mut hi = f32::MIN;
+        let mut amp = 0.0f32;
         for &s in &data[start..end] {
-            let v = s.clamp(-1.0, 1.0);
-            if v < lo { lo = v; }
-            if v > hi { hi = v; }
+            let v = s.clamp(-1.0, 1.0).abs();
+            if v > amp {
+                amp = v;
+            }
         }
-        if lo == f32::MAX {
+        if amp < 0.003 {
             continue;
         }
-        let x = rect.left() + col as f32;
-        painter.line_segment([egui::pos2(x, mid - hi * half_h), egui::pos2(x, mid - lo * half_h)], egui::Stroke::new(width, color));
+        let x = rect.left() + (col as f32) * 2.0;
+        let y0 = mid - amp * half_h;
+        let y1 = mid + amp * half_h;
+        let edge_col = mixc(c_center, c_edge, amp.clamp(0.0, 1.0));
+        painter.rect_filled(egui::Rect::from_min_size(egui::pos2(x - 1.0, y0), egui::vec2(3.0, (y1 - y0).max(1.0))), 1.0, egui::Color32::from_rgba_unmultiplied(edge_col.r(), edge_col.g(), edge_col.b(), (alpha as f32 * 0.18) as u8));
+        let bands = 6usize;
+        let seg_h = (y1 - y0) / (bands as f32);
+        for b in 0..bands {
+            let ya = y0 + (b as f32) * seg_h;
+            let dist = (((ya + seg_h * 0.5) - mid).abs() / half_h).clamp(0.0, 1.0);
+            let col = mixc(c_center, c_edge, dist);
+            painter.rect_filled(egui::Rect::from_min_size(egui::pos2(x - 1.0, ya), egui::vec2(2.0, seg_h + 0.4)), 0.8, egui::Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), alpha));
+        }
     }
 }
 
@@ -324,11 +342,9 @@ fn draw_waveform(painter: &egui::Painter, rect: egui::Rect, input: &[f32], outpu
     painter.rect_filled(rect, 8.0, egui::Color32::from_rgba_unmultiplied(11, 13, 20, 205));
     let mid = rect.center().y;
     painter.line_segment([egui::pos2(rect.left(), mid), egui::pos2(rect.right(), mid)], egui::Stroke::new(1.0, egui::Color32::from_rgba_unmultiplied(255, 255, 255, 35)));
-    draw_series(painter, rect, input, egui::Color32::from_rgba_unmultiplied(165, 140, 255, 170), 1.0);
-    draw_series(painter, rect, output, egui::Color32::from_rgba_unmultiplied(80, 200, 255, 45), 3.0);
-    draw_series(painter, rect, output, egui::Color32::from_rgb(110, 225, 255), 1.2);
+    draw_mirrored(painter, rect, input, egui::Color32::from_rgb(196, 181, 253), egui::Color32::from_rgb(139, 92, 246), 110);
+    draw_mirrored(painter, rect, output, egui::Color32::from_rgb(56, 189, 248), egui::Color32::from_rgb(99, 102, 241), 240);
 }
-
 
 fn mixc(a: egui::Color32, b: egui::Color32, t: f32) -> egui::Color32 {
     let t = t.clamp(0.0, 1.0);
@@ -548,11 +564,12 @@ fn draw_spectrum(painter: &egui::Painter, rect: egui::Rect, levels: &[f32], peak
     let gap = 2.0f32;
     let bw = ((rect.width() - gap * ((n - 1) as f32)) / (n as f32)).max(1.0);
     let usable_h = rect.height() - 20.0;
+    let base_y = rect.bottom() - 16.0;
     let grid_freqs: [(f32, &str); 8] = [(100.0, "100"), (200.0, "200"), (400.0, "400"), (800.0, "800"), (1600.0, "1.6k"), (3200.0, "3.2k"), (6400.0, "6.4k"), (12800.0, "12.8k")];
     for (freq, label) in grid_freqs {
         let fx = ((freq / 60.0).ln() / (16000.0f32 / 60.0).ln()).clamp(0.0, 1.0);
         let x = rect.left() + fx * rect.width();
-        painter.line_segment([egui::pos2(x, rect.top() + 4.0), egui::pos2(x, rect.bottom() - 16.0)], egui::Stroke::new(1.0, egui::Color32::from_rgba_unmultiplied(255, 255, 255, 26)));
+        painter.line_segment([egui::pos2(x, rect.top() + 4.0), egui::pos2(x, base_y)], egui::Stroke::new(1.0, egui::Color32::from_rgba_unmultiplied(255, 255, 255, 26)));
         painter.text(egui::pos2(x, rect.bottom() - 4.0), egui::Align2::CENTER_BOTTOM, label, egui::FontId::proportional(10.0), egui::Color32::from_rgb(140, 148, 168));
     }
     for i in 0..n {
@@ -560,39 +577,66 @@ fn draw_spectrum(painter: &egui::Painter, rect: egui::Rect, levels: &[f32], peak
             let ih = in_levels[i].clamp(0.0, 1.0) * usable_h;
             if ih > 0.5 {
                 let x = rect.left() + (i as f32) * (bw + gap);
-                let seg = egui::Rect::from_min_size(egui::pos2(x, rect.bottom() - 16.0 - ih), egui::vec2(bw, ih));
+                let seg = egui::Rect::from_min_size(egui::pos2(x, base_y - ih), egui::vec2(bw, ih));
                 painter.rect_filled(seg, 1.5, egui::Color32::from_rgba_unmultiplied(150, 100, 255, 105));
             }
         }
     }
-    let c_cyan = egui::Color32::from_rgb(52, 196, 255);
-    let c_violet = egui::Color32::from_rgb(150, 92, 255);
-    let c_magenta = egui::Color32::from_rgb(255, 84, 180);
-    let slices = 6usize;
+    let c_cyan = egui::Color32::from_rgb(56, 189, 248);
+    let c_indigo = egui::Color32::from_rgb(99, 102, 241);
+    let bass_n = 8usize.min(n);
+    let bass = levels[..bass_n].iter().sum::<f32>() / (bass_n as f32).max(1.0);
+    let glow_alpha = 26.0 + 64.0 * bass.clamp(0.0, 1.0);
     for i in 0..n {
-        let t = i as f32 / ((n - 1) as f32);
-        let base_color = if t < 0.5 { mixc(c_cyan, c_violet, t * 2.0) } else { mixc(c_violet, c_magenta, (t - 0.5) * 2.0) };
+        let lvl = levels[i].clamp(0.0, 1.0);
+        let h = lvl * usable_h;
+        if h > 1.5 {
+            let t = i as f32 / ((n - 1) as f32).max(1.0);
+            let col = mixc(c_cyan, c_indigo, t);
+            let x = rect.left() + (i as f32) * (bw + gap);
+            let glow = egui::Rect::from_min_size(egui::pos2(x - 1.5, base_y - h - 2.0), egui::vec2(bw + 3.0, h + 2.0));
+            painter.rect_filled(glow, 3.0, egui::Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), glow_alpha as u8));
+        }
+    }
+    let bands = 10usize;
+    for i in 0..n {
+        let t = i as f32 / ((n - 1) as f32).max(1.0);
+        let base_color = mixc(c_cyan, c_indigo, t);
         let x = rect.left() + (i as f32) * (bw + gap);
         let lvl = levels[i].clamp(0.0, 1.0);
         let h = lvl * usable_h;
         if h > 0.5 {
-            let seg_h = h / (slices as f32);
-            for s in 0..slices {
-                let sf = s as f32 / ((slices - 1) as f32);
-                let bright = 0.30 + 0.70 * sf * (0.45 + 0.55 * lvl);
+            let seg_h = h / (bands as f32);
+            for s in 0..bands {
+                let frac = s as f32 / ((bands - 1) as f32);
+                let alpha = (34.0 + 150.0 * frac * (0.55 + 0.45 * lvl)) as u8;
+                let bright = 0.35 + 0.65 * frac;
                 let col = mixc(egui::Color32::from_rgb(16, 18, 30), base_color, bright);
-                let y_top = rect.bottom() - 16.0 - (s as f32 + 1.0) * seg_h;
+                let y_top = base_y - (s as f32 + 1.0) * seg_h;
                 let seg = egui::Rect::from_min_size(egui::pos2(x, y_top), egui::vec2(bw, seg_h + 0.5));
-                painter.rect_filled(seg, 1.5, col);
+                painter.rect_filled(seg, 1.2, egui::Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), alpha));
             }
+            let cap_y = base_y - h;
+            painter.line_segment([egui::pos2(x, cap_y), egui::pos2(x + bw, cap_y)], egui::Stroke::new(1.4, egui::Color32::from_rgba_unmultiplied(base_color.r(), base_color.g(), base_color.b(), 220)));
         }
         if i < peaks.len() {
-            let py = rect.bottom() - 16.0 - peaks[i].clamp(0.0, 1.0) * usable_h;
-            let tick = egui::Rect::from_min_size(egui::pos2(x, py - 1.0), egui::vec2(bw, 2.0));
-            painter.rect_filled(tick, 1.0, egui::Color32::from_rgba_unmultiplied(255, 255, 255, 190));
+            let py = base_y - peaks[i].clamp(0.0, 1.0) * usable_h;
+            let tick = egui::Rect::from_min_size(egui::pos2(x, py - 0.75), egui::vec2(bw, 1.5));
+            painter.rect_filled(tick, 0.8, egui::Color32::from_rgba_unmultiplied(255, 255, 255, 105));
         }
     }
-    painter.line_segment([egui::pos2(rect.left(), rect.bottom() - 16.5), egui::pos2(rect.right(), rect.bottom() - 16.5)], egui::Stroke::new(1.0, egui::Color32::from_rgba_unmultiplied(255, 255, 255, 45)));
+    if n > 1 {
+        for i in 0..(n - 1) {
+            let x0 = rect.left() + (i as f32) * (bw + gap) + bw * 0.5;
+            let x1 = rect.left() + ((i + 1) as f32) * (bw + gap) + bw * 0.5;
+            let y0 = base_y - levels[i].clamp(0.0, 1.0) * usable_h;
+            let y1 = base_y - levels[i + 1].clamp(0.0, 1.0) * usable_h;
+            let t = i as f32 / ((n - 1) as f32);
+            let col = mixc(c_cyan, c_indigo, t);
+            painter.line_segment([egui::pos2(x0, y0), egui::pos2(x1, y1)], egui::Stroke::new(1.3, egui::Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 150)));
+        }
+    }
+    painter.line_segment([egui::pos2(rect.left(), base_y - 0.5), egui::pos2(rect.right(), base_y - 0.5)], egui::Stroke::new(1.0, egui::Color32::from_rgba_unmultiplied(255, 255, 255, 45)));
 }
 impl VoiceApp {
     pub fn new(_cc: &eframe::CreationContext<'_>) -> Self {
@@ -624,6 +668,7 @@ impl VoiceApp {
             vu_in_db: -60.0,
             vu_out_db: -60.0,
             gr_display_db: 0.0,
+            agc_display_db: 0.0,
             gate_lamp: false,
             vad_level: 0.0,
             wave_in: Vec::new(),
@@ -718,6 +763,7 @@ impl VoiceApp {
         self.vu_in_peak = peak_update(self.vu_in_peak, in_db, &mut self.vu_in_peak_timer);
         self.vu_out_peak = peak_update(self.vu_out_peak, out_db, &mut self.vu_out_peak_timer);
         self.gr_display_db = self.meters.gain_reduction_db();
+        self.agc_display_db = self.meters.agc_gain_db();
         self.gate_lamp = self.meters.gate_open.load(Ordering::Relaxed);
         self.vad_level = self.meters.noise_vad();
         let energy_target = ((self.vu_out_db + 42.0) / 42.0).clamp(0.0, 1.0);
@@ -944,45 +990,67 @@ impl VoiceApp {
                     self.output_devices = outs;
                 }
             });
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
-                ui.label(egui::RichText::new("Пресеты:").size(12.5).strong().color(egui::Color32::from_rgb(226, 232, 240)));
-                for i in 0..self.factory.len() {
-                    let (name, cfg_clone) = {
-                        let (n, c) = &self.factory[i];
-                        (*n, c.clone())
-                    };
-                    let is_active = {
-                        let mut cur = self.config.clone();
-                        cur.input_device = None;
-                        cur.output_device = None;
-                        cur.monitor_device = None;
-                        cur.viz_mode = 0;
-                        let mut want = cfg_clone.clone();
-                        want.viz_mode = 0;
-                        cur == want
-                    };
-                    let btn_fill = if is_active { egui::Color32::from_rgb(56, 189, 248) } else { egui::Color32::from_rgb(30, 34, 48) };
-                    let btn_text = if is_active { egui::Color32::from_rgb(9, 10, 15) } else { egui::Color32::from_rgb(226, 232, 240) };
-                    if ui.add(egui::Button::new(egui::RichText::new(name).size(12.0).color(btn_text)).fill(btn_fill)).clicked() {
-                        self.apply_preset(&cfg_clone, name);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(8.0, 4.0);
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
+                    for row in 0..2 {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
+                            if row == 0 {
+                                ui.label(egui::RichText::new("Пресеты:").size(12.5).strong().color(egui::Color32::from_rgb(226, 232, 240)));
+                            } else {
+                                ui.allocate_exact_size(egui::vec2(62.0, 24.0), egui::Sense::hover());
+                            }
+                            for i in (row * 5)..((row + 1) * 5) {
+                                if i >= self.factory.len() {
+                                    break;
+                                }
+                                let (name, cfg_clone) = {
+                                    let (n, c) = &self.factory[i];
+                                    (*n, c.clone())
+                                };
+                                let is_active = {
+                                    let mut cur = self.config.clone();
+                                    cur.input_device = None;
+                                    cur.output_device = None;
+                                    cur.monitor_device = None;
+                                    cur.viz_mode = 0;
+                                    let mut want = cfg_clone.clone();
+                                    want.viz_mode = 0;
+                                    cur == want
+                                };
+                                let btn_fill = if is_active { egui::Color32::from_rgb(56, 189, 248) } else { egui::Color32::from_rgb(30, 34, 48) };
+                                let btn_text = if is_active { egui::Color32::from_rgb(9, 10, 15) } else { egui::Color32::from_rgb(226, 232, 240) };
+                                if ui.add(egui::Button::new(egui::RichText::new(name).size(11.5).color(btn_text)).fill(btn_fill)).clicked() {
+                                    self.apply_preset(&cfg_clone, name);
+                                }
+                            }
+                        });
                     }
-                }
-                if !self.user_presets.is_empty() {
-                    ui.label(egui::RichText::new("Мои:").size(12.0).color(egui::Color32::from_rgb(148, 163, 184)));
-                    for (i, preset) in self.user_presets.iter().enumerate() {
-                        if ui.add(egui::Button::new(egui::RichText::new(preset.name.as_str()).size(12.0).color(egui::Color32::from_rgb(248, 250, 252))).fill(egui::Color32::from_rgb(30, 34, 48))).on_hover_text("Загрузить пользовательский пресет").clicked() {
-                            load_idx = Some(i);
-                        }
-                        if ui.button("×").on_hover_text("Удалить пресет").clicked() {
-                            delete_idx = Some(i);
-                        }
+                });
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
+                    if !self.user_presets.is_empty() {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(egui::RichText::new("Мои:").size(12.0).color(egui::Color32::from_rgb(148, 163, 184)));
+                            for (i, preset) in self.user_presets.iter().enumerate() {
+                                if ui.add(egui::Button::new(egui::RichText::new(preset.name.as_str()).size(12.0).color(egui::Color32::from_rgb(248, 250, 252))).fill(egui::Color32::from_rgb(30, 34, 48))).on_hover_text("Загрузить пользовательский пресет").clicked() {
+                                    load_idx = Some(i);
+                                }
+                                if ui.button("×").on_hover_text("Удалить пресет").clicked() {
+                                    delete_idx = Some(i);
+                                }
+                            }
+                        });
                     }
-                }
-                ui.add(egui::TextEdit::singleline(&mut self.preset_name).hint_text("Имя пресета").desired_width(150.0));
-                if ui.add(egui::Button::new(egui::RichText::new("Сохранить").size(12.5).strong().color(egui::Color32::from_rgb(9, 10, 15))).fill(egui::Color32::from_rgb(56, 189, 248))).on_hover_text("Сохранить текущий набор как пользовательский пресет").clicked() {
-                    self.save_current_preset();
-                }
+                    ui.horizontal(|ui| {
+                        ui.add(egui::TextEdit::singleline(&mut self.preset_name).hint_text("Имя пресета").desired_width(150.0));
+                        if ui.add(egui::Button::new(egui::RichText::new("Сохранить").size(12.5).strong().color(egui::Color32::from_rgb(9, 10, 15))).fill(egui::Color32::from_rgb(56, 189, 248))).on_hover_text("Сохранить текущий набор как пользовательский пресет").clicked() {
+                            self.save_current_preset();
+                        }
+                    });
+                });
             });
             if let Some(i) = load_idx {
                 if let Some(p) = self.user_presets.get(i) {
@@ -1008,9 +1076,6 @@ impl VoiceApp {
             if !self.preset_message.is_empty() {
                 ui.label(egui::RichText::new(self.preset_message.as_str()).size(11.5).color(egui::Color32::from_rgb(148, 163, 184)));
             }
-            let (status_rect, status_resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 14.0), egui::Sense::hover());
-            ui.painter().with_clip_rect(status_rect).text(status_rect.left_center(), egui::Align2::LEFT_CENTER, self.status_message.as_str(), egui::FontId::proportional(11.5), egui::Color32::from_rgb(100, 116, 139));
-            status_resp.on_hover_text(self.status_message.clone());
         });
         ui.add_space(8.0);
     }
@@ -1018,12 +1083,12 @@ impl VoiceApp {
     fn studio_card(&mut self, ui: &mut egui::Ui) {
         ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
         panel(ui, |ui| {
-            ui.spacing_mut().item_spacing = egui::vec2(8.0, 4.0);
+            ui.spacing_mut().item_spacing = egui::vec2(8.0, 3.0);
             let w = ui.available_width();
             if card_header(ui, "Вход и шумоподавление", Some(&mut self.config.noise_enabled), w) {
                 self.dirty = true;
             }
-            if track_slider(ui, "input_gain", &mut self.config.input_gain_db, -12.0..=24.0, 0.0, "Input Gain", "dB", w) {
+            if track_slider(ui, "input_gain", &mut self.config.input_gain_db, -12.0..=36.0, 0.0, "Input Gain", "dB", w) {
                 self.dirty = true;
             }
             let mut mix_pct = self.config.noise_mix * 100.0;
@@ -1034,18 +1099,25 @@ impl VoiceApp {
             if track_slider(ui, "hp_freq", &mut self.config.hp_freq, 40.0..=160.0, 80.0, "High-Pass", "Hz", w) {
                 self.dirty = true;
             }
+            ui.horizontal(|ui| {
+                if module_switch(ui, &mut self.config.agc_enabled) {
+                    self.dirty = true;
+                }
+                ui.label(egui::RichText::new("AGC").size(12.5).strong().color(egui::Color32::from_rgb(203, 213, 225)));
+                let avail = ui.available_width();
+                let (rect, _resp) = ui.allocate_exact_size(egui::vec2(avail.max(40.0), 18.0), egui::Sense::hover());
+                let text = format!("{:+.1} dB", self.agc_display_db);
+                ui.painter().with_clip_rect(rect).text(rect.right_center(), egui::Align2::RIGHT_CENTER, text, egui::FontId::monospace(12.0), egui::Color32::from_rgb(56, 189, 248));
+            });
+            if track_slider(ui, "agc_target", &mut self.config.agc_target_db, -24.0..=-6.0, -14.0, "Целевой уровень", "dBFS", w) {
+                self.dirty = true;
+            }
             if track_slider(ui, "gate_thr", &mut self.config.gate_threshold_db, -70.0..=-10.0, -45.0, "Gate Threshold", "dB", w) {
-                self.dirty = true;
-            }
-            if track_slider(ui, "gate_att", &mut self.config.gate_attack_ms, 0.1..=100.0, 10.0, "Gate Attack", "ms", w) {
-                self.dirty = true;
-            }
-            if track_slider(ui, "gate_rel", &mut self.config.gate_release_ms, 10.0..=1000.0, 150.0, "Gate Release", "ms", w) {
                 self.dirty = true;
             }
         });
         panel(ui, |ui| {
-            ui.spacing_mut().item_spacing = egui::vec2(8.0, 4.0);
+            ui.spacing_mut().item_spacing = egui::vec2(8.0, 3.0);
             let w = ui.available_width();
             let mut eq_on = self.config.low_shelf_enabled || self.config.mid_enabled || self.config.high_shelf_enabled;
             if card_header(ui, "3-Band EQ", Some(&mut eq_on), w) {
@@ -1068,7 +1140,7 @@ impl VoiceApp {
             }
         });
         panel(ui, |ui| {
-            ui.spacing_mut().item_spacing = egui::vec2(8.0, 4.0);
+            ui.spacing_mut().item_spacing = egui::vec2(8.0, 3.0);
             let w = ui.available_width();
             if card_header(ui, "Компрессор и лимитер", Some(&mut self.config.comp_enabled), w) {
                 self.dirty = true;
@@ -1110,12 +1182,12 @@ impl VoiceApp {
             });
             match self.config.viz_mode {
                 1 => {
-                    let (wrect, _wresp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 140.0), egui::Sense::hover());
+                    let (wrect, _wresp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 120.0), egui::Sense::hover());
                     let inner = egui::Rect::from_min_size(egui::pos2(wrect.left() + 8.0, wrect.top()), egui::vec2((wrect.width() - 16.0).max(10.0), wrect.height()));
                     draw_waveform(ui.painter(), inner, &self.wave_in.clone(), &self.wave_out.clone());
                 }
                 2 => {
-                    let (wrect, _wresp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 165.0), egui::Sense::hover());
+                    let (wrect, _wresp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 145.0), egui::Sense::hover());
                     let spec_full = egui::Rect::from_min_size(wrect.min, egui::vec2(wrect.width(), wrect.height() * 0.58));
                     let spec_rect = egui::Rect::from_min_size(egui::pos2(spec_full.left() + 8.0, spec_full.top()), egui::vec2((spec_full.width() - 16.0).max(10.0), spec_full.height()));
                     draw_spectrum(ui.painter(), spec_rect, &self.fft.levels.clone(), &self.fft.peaks.clone(), &self.fft_in.levels.clone());
@@ -1123,7 +1195,7 @@ impl VoiceApp {
                     draw_waveform(ui.painter(), wave_rect, &self.wave_in.clone(), &self.wave_out.clone());
                 }
                 _ => {
-                    let (wrect, _wresp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 150.0), egui::Sense::hover());
+                    let (wrect, _wresp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 130.0), egui::Sense::hover());
                     let spec_rect = egui::Rect::from_min_size(egui::pos2(wrect.left() + 8.0, wrect.top()), egui::vec2((wrect.width() - 16.0).max(10.0), wrect.height()));
                     draw_spectrum(ui.painter(), spec_rect, &self.fft.levels.clone(), &self.fft.peaks.clone(), &self.fft_in.levels.clone());
                 }

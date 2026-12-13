@@ -7,11 +7,13 @@ mod tray;
 mod ui;
 
 fn main() {
+    let (icon_rgba, icon_w, icon_h) = tray::app_icon_rgba();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1280.0, 820.0])
             .with_min_inner_size([1100.0, 760.0])
             .with_title("MICGOVORIK")
+            .with_icon(egui::IconData { rgba: icon_rgba.into(), width: icon_w, height: icon_h })
             .with_decorations(false)
             .with_transparent(true),
         renderer: eframe::Renderer::Glow,
