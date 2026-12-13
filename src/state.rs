@@ -182,6 +182,34 @@ pub fn cascade_db(coefficients: &[Biquad; 5], frequency: f64) -> f64 {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MicProfile {
+    pub calibrated: bool,
+    pub device_name: String,
+    pub input_gain_db: f32,
+    pub gate_open_db: f32,
+    pub gate_close_db: f32,
+    pub rnnoise_mix: f32,
+    pub high_pass_hz: f32,
+    pub lock_to_presets: bool,
+}
+
+impl Default for MicProfile {
+    fn default() -> Self {
+        Self {
+            calibrated: false,
+            device_name: String::new(),
+            input_gain_db: 0.0,
+            gate_open_db: -42.0,
+            gate_close_db: -48.0,
+            rnnoise_mix: 0.65,
+            high_pass_hz: 85.0,
+            lock_to_presets: true,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Config {
     pub input_device: Option<String>,
     pub output_device: Option<String>,
@@ -277,6 +305,8 @@ pub struct Config {
     pub monitor_gain_db: f32,
     #[serde(default)]
     pub voice_muted: bool,
+    #[serde(default)]
+    pub mic_profile: MicProfile,
 }
 
 impl Default for Config {
@@ -343,6 +373,7 @@ impl Default for Config {
             output_gain_db: 0.0,
             monitor_gain_db: 0.0,
             voice_muted: false,
+            mic_profile: MicProfile::default(),
         }
     }
 }
@@ -390,6 +421,11 @@ impl Config {
         self.viz_mode = self.viz_mode.min(2);
         self.output_gain_db = clamp_f(self.output_gain_db, -30.0, 12.0, 0.0);
         self.monitor_gain_db = clamp_f(self.monitor_gain_db, -30.0, 12.0, 0.0);
+        self.mic_profile.input_gain_db = clamp_f(self.mic_profile.input_gain_db, -24.0, 36.0, 0.0);
+        self.mic_profile.gate_open_db = clamp_f(self.mic_profile.gate_open_db, -70.0, -10.0, -42.0);
+        self.mic_profile.gate_close_db = clamp_f(self.mic_profile.gate_close_db, -76.0, -10.0, -48.0);
+        self.mic_profile.rnnoise_mix = clamp_f(self.mic_profile.rnnoise_mix, 0.0, 1.0, 0.65);
+        self.mic_profile.high_pass_hz = clamp_f(self.mic_profile.high_pass_hz, 20.0, 500.0, 100.0);
         self
     }
 }
@@ -579,6 +615,7 @@ pub struct Meters {
     pub calib_agc_target_db: AtomicU32,
     pub calib_snr_db: AtomicU32,
     pub calib_noise_p90: AtomicU32,
+    pub calib_high_pass_hz: AtomicU32,
 }
 
 impl Meters {
@@ -607,6 +644,7 @@ impl Meters {
             calib_agc_target_db: AtomicU32::new(0),
             calib_snr_db: AtomicU32::new(0),
             calib_noise_p90: AtomicU32::new(0),
+            calib_high_pass_hz: AtomicU32::new(0),
         }
     }
 
@@ -645,6 +683,8 @@ impl Meters {
     pub fn calib_snr_db(&self) -> f32 { load_f32(&self.calib_snr_db) }
 
     pub fn calib_noise_p90(&self) -> f32 { load_f32(&self.calib_noise_p90) }
+
+    pub fn calib_high_pass_hz(&self) -> f32 { load_f32(&self.calib_high_pass_hz) }
 
     pub fn raw_input_peak(&self) -> f32 { load_f32(&self.raw_input_peak) }
 

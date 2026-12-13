@@ -59,6 +59,7 @@ pub struct CalibrationResult {
     pub agc_target_db: f64,
     pub snr_db: f64,
     pub noise_p90: f64,
+    pub high_pass_hz: f64,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -184,22 +185,23 @@ fn compute(silence: &[FrameStat], speech: &[FrameStat]) -> Result<CalibrationRes
     if !input_gain_db.is_finite() || input_gain_db < -24.0 {
         return Err(CalibrationError::InvalidGain);
     }
-    let gate_lower = noise_p90 + 6.0;
-    let gate_upper = (speech_p20 - 6.0).min(-32.0);
+    let gate_lower = noise_p90 + 8.0;
+    let gate_upper = (speech_p20 - 4.0).min(-30.0);
     if gate_upper <= gate_lower {
         return Err(CalibrationError::GateRangeTooNarrow);
     }
-    let gate_open_db = 0.5 * (gate_lower + gate_upper);
+    let gate_open_db = gate_lower + 0.65 * (gate_upper - gate_lower);
     let gate_close_db = gate_open_db - 6.0;
-    let t = ((snr_db - 12.0) / 13.0).clamp(0.0, 1.0);
+    let t = ((snr_db - 10.0) / 18.0).clamp(0.0, 1.0);
     Ok(CalibrationResult {
         input_gain_db,
         gate_open_db,
         gate_close_db,
-        noise_mix: 0.70 - 0.35 * t,
+        noise_mix: 0.85 - 0.20 * t,
         agc_target_db: -16.0,
         snr_db,
         noise_p90,
+        high_pass_hz: 100.0,
     })
 }
 
@@ -240,9 +242,10 @@ mod tests {
         let result = run_session(&normal_silence(), &normal_speech()).expect("normal voice");
         assert!((result.noise_p90 + 60.0).abs() < 1.0e-9);
         assert!(result.input_gain_db.abs() < 1.0e-9);
-        assert!((result.gate_open_db + 43.0).abs() < 1.0e-9);
-        assert!((result.gate_close_db + 49.0).abs() < 1.0e-9);
-        assert!((result.noise_mix - 0.35).abs() < 1.0e-9);
+        assert!((result.gate_open_db + 37.7).abs() < 1.0e-9);
+        assert!((result.gate_close_db + 43.7).abs() < 1.0e-9);
+        assert!((result.noise_mix - 0.65).abs() < 1.0e-9);
+        assert!((result.high_pass_hz - 100.0).abs() < 1.0e-9);
         assert!((result.agc_target_db + 16.0).abs() < 1.0e-9);
         assert!(result.snr_db > 30.0);
     }

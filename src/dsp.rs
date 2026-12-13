@@ -148,6 +148,7 @@ struct NoiseMix {
     wet_gain: f32,
     vad: f32,
     gate_open: bool,
+    agc_hold_frames: u32,
 }
 
 impl NoiseMix {
@@ -165,6 +166,7 @@ impl NoiseMix {
             wet_gain: 0.0,
             vad: 0.0,
             gate_open: false,
+            agc_hold_frames: 0,
         }
     }
 
@@ -180,6 +182,7 @@ impl NoiseMix {
         self.wet_gain = 0.0;
         self.vad = 0.0;
         self.gate_open = false;
+        self.agc_hold_frames = 0;
     }
 
     fn detector_step(&mut self, dry_power: f32, open_db: f32, close_db: f32) -> f32 {
@@ -188,6 +191,7 @@ impl NoiseMix {
         let alpha = if dry_power > self.detector_power { attack } else { release };
         self.detector_power += alpha * (dry_power - self.detector_power);
         let detector_db = 10.0 * self.detector_power.max(1.0e-12).log10();
+        let was_open = self.gate_state;
         if !self.gate_state {
             self.below_ms = 0;
             if detector_db >= open_db {
@@ -201,6 +205,11 @@ impl NoiseMix {
             }
         } else {
             self.below_ms = 0;
+        }
+        if !was_open && self.gate_state {
+            self.agc_hold_frames = 25;
+        } else if self.agc_hold_frames > 0 {
+            self.agc_hold_frames -= 1;
         }
         10.0 * dry_power.max(1.0e-12).log10()
     }
@@ -237,8 +246,10 @@ impl NoiseMix {
             let agc_start = db_to_linear(self.agc_db);
             if vp.agc_enabled && self.gate_state && input_db >= -50.0 {
                 let target_db = (vp.agc_target_db - input_db).clamp(-12.0, 12.0);
-                let alpha = if target_db < self.agc_db { agc_down } else { agc_up };
-                self.agc_db += alpha * (target_db - self.agc_db);
+                if target_db <= self.agc_db || self.agc_hold_frames == 0 {
+                    let alpha = if target_db < self.agc_db { agc_down } else { agc_up };
+                    self.agc_db += alpha * (target_db - self.agc_db);
+                }
             }
             let agc_end = db_to_linear(self.agc_db);
             self.gate_open = self.gate_state;
@@ -312,8 +323,10 @@ impl NoiseMix {
         let agc_start = db_to_linear(self.agc_db);
         if vp.agc_enabled && done.open && done.input_db >= -50.0 {
             let target_db = (vp.agc_target_db - done.input_db).clamp(-12.0, 12.0);
-            let alpha = if target_db < self.agc_db { agc_down } else { agc_up };
-            self.agc_db += alpha * (target_db - self.agc_db);
+            if target_db <= self.agc_db || self.agc_hold_frames == 0 {
+                let alpha = if target_db < self.agc_db { agc_down } else { agc_up };
+                self.agc_db += alpha * (target_db - self.agc_db);
+            }
         }
         let agc_end = db_to_linear(self.agc_db);
         self.vad = done.vad;
@@ -804,6 +817,7 @@ impl Processor {
                         meters.calib_agc_target_db.store((result.agc_target_db as f32).to_bits(), Ordering::Relaxed);
                         meters.calib_snr_db.store((result.snr_db as f32).to_bits(), Ordering::Relaxed);
                         meters.calib_noise_p90.store((result.noise_p90 as f32).to_bits(), Ordering::Relaxed);
+                        meters.calib_high_pass_hz.store((result.high_pass_hz as f32).to_bits(), Ordering::Relaxed);
                         meters.calib_error.store(0, Ordering::Relaxed);
                         meters.calib_status.store(3, Ordering::Relaxed);
                     }

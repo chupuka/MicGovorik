@@ -2,7 +2,7 @@ use crate::audio::{enumerate_devices, pick_vbcable_input, AudioEngine};
 use crate::soundpad::{HotkeyTarget, PadControl, PadStatus, PlayMode, PAD_COUNT};
 use crate::state::{
     cascade_db, config_path, eq_coefficients, factory_presets, linear_to_db, load_config, load_user_presets, save_config,
-    save_user_presets, spawn_config_saver, Config, Meters, SharedParams, UserPreset,
+    save_user_presets, spawn_config_saver, Config, Meters, MicProfile, SharedParams, UserPreset,
 };
 use crate::tray::{TrayAction, TrayController};
 use std::sync::atomic::Ordering;
@@ -1363,6 +1363,15 @@ impl VoiceApp {
     }
 
     fn preset_match(&self, cfg: &Config) -> bool {
+        let mut exp = cfg.clone();
+        if self.config.mic_profile.calibrated && self.config.mic_profile.lock_to_presets {
+            let p = &self.config.mic_profile;
+            exp.input_gain_db = p.input_gain_db;
+            exp.gate_threshold_db = p.gate_open_db;
+            exp.noise_mix = p.rnnoise_mix;
+            exp.hp_freq = exp.hp_freq.clamp(40.0, 160.0).max(p.high_pass_hz);
+        }
+        let cfg = &exp;
         let c = &self.config;
         !cfg.monitor_enabled && c.bypass == cfg.bypass && (c.input_gain_db - cfg.input_gain_db.clamp(-24.0, 36.0)).abs() <= 0.05 && c.noise_enabled == cfg.noise_enabled &&
             (c.noise_mix - cfg.noise_mix.clamp(0.0, 1.0)).abs() <= 0.01 && c.hp_enabled == cfg.hp_enabled && (c.hp_freq - cfg.hp_freq.clamp(40.0, 160.0)).abs() <= 0.05 &&
@@ -1417,11 +1426,19 @@ impl VoiceApp {
         let output_device = self.config.output_device.take();
         let monitor_device = self.config.monitor_device.take();
         let monitor_enabled = self.config.monitor_enabled;
+        let mic_profile = self.config.mic_profile.clone();
         self.config = cfg.clone().sanitized();
         self.config.input_device = input_device;
         self.config.output_device = output_device;
         self.config.monitor_device = monitor_device;
         self.config.monitor_enabled = monitor_enabled;
+        self.config.mic_profile = mic_profile.clone();
+        if mic_profile.calibrated && mic_profile.lock_to_presets {
+            self.config.input_gain_db = mic_profile.input_gain_db.clamp(-24.0, 36.0);
+            self.config.gate_threshold_db = mic_profile.gate_open_db.clamp(-70.0, -10.0);
+            self.config.noise_mix = mic_profile.rnnoise_mix.clamp(0.0, 1.0);
+            self.config.hp_freq = self.config.hp_freq.max(mic_profile.high_pass_hz.clamp(20.0, 500.0));
+        }
         self.shared.apply(&self.config);
         self.dirty = true;
         self.preset_message = format!("\u{0417}\u{0430}\u{0433}\u{0440}\u{0443}\u{0436}\u{0435}\u{043D} \u{043F}\u{0440}\u{0435}\u{0441}\u{0435}\u{0442}: {name}");
@@ -1441,6 +1458,7 @@ impl VoiceApp {
         cfg.output_device = None;
         cfg.monitor_device = None;
         cfg.monitor_enabled = false;
+        cfg.mic_profile = MicProfile::default();
         let mut message = format!("\u{041F}\u{0440}\u{0435}\u{0441}\u{0435}\u{0442} \u{0441}\u{043E}\u{0445}\u{0440}\u{0430}\u{043D}\u{0451}\u{043D}: {name}");
         if let Some(existing) = self.user_presets.iter_mut().find(|p| p.name == name) {
             existing.config = cfg;
@@ -1500,6 +1518,23 @@ impl VoiceApp {
             self.config.noise_mix = self.meters.calib_noise_mix().clamp(0.0, 1.0);
             self.config.agc_target_db = self.meters.calib_agc_target_db().clamp(-24.0, -6.0);
             self.config.agc_enabled = true;
+            self.config.hp_freq = self.meters.calib_high_pass_hz().clamp(20.0, 500.0);
+            let calib_gain_db = self.config.input_gain_db;
+            let calib_gate_open_db = self.config.gate_threshold_db;
+            let calib_mix = self.config.noise_mix;
+            let calib_hp_hz = self.config.hp_freq;
+            let calib_lock = self.config.mic_profile.lock_to_presets;
+            let calib_device = self.config.input_device.clone().unwrap_or_default();
+            self.config.mic_profile = MicProfile {
+                calibrated: true,
+                device_name: calib_device,
+                input_gain_db: calib_gain_db,
+                gate_open_db: calib_gate_open_db,
+                gate_close_db: self.meters.calib_gate_close_db().clamp(-76.0, -10.0),
+                rnnoise_mix: calib_mix,
+                high_pass_hz: calib_hp_hz,
+                lock_to_presets: calib_lock,
+            };
             self.calib_info_text = format!(
                 "SNR {:.1} dB · шум {:.1} dB · гейт {:.1}/{:.1} dB",
                 self.meters.calib_snr_db(),
@@ -2434,7 +2469,7 @@ impl VoiceApp {
             }
             let w = ui.available_width();
             {
-                let (r, _r1) = ui.allocate_exact_size(egui::vec2(w, 396.0), egui::Sense::hover());
+                let (r, _r1) = ui.allocate_exact_size(egui::vec2(w, 424.0), egui::Sense::hover());
                 let noise_on = self.config.noise_enabled;
                 let (mut body, ch) = begin_card(ui, r, "Очистка", C_CYAN, noise_on, Some(&mut self.config.noise_enabled), None);
                 if ch {
@@ -2442,6 +2477,10 @@ impl VoiceApp {
                 }
                 let bw = (r.width() - 24.0).max(120.0);
                 let slot = 40.0;
+                let prev_profile_gain = self.config.input_gain_db;
+                let prev_profile_mix = self.config.noise_mix;
+                let prev_profile_hp = self.config.hp_freq;
+                let prev_profile_gate = self.config.gate_threshold_db;
                 cfg_slider(&mut body, &mut self.dirty, "rk_input_gain", &mut self.config.input_gain_db, -24.0..=36.0, 0.0, "Input Gain", "dB", bw, slot);
                 let mut mix_pct = self.config.noise_mix * 100.0;
                 if neon_slider(&mut body, "rk_noise_mix", &mut mix_pct, 0.0..=100.0, 65.0, "RNNoise", "%", bw, slot) {
@@ -2475,6 +2514,21 @@ impl VoiceApp {
                     }
                 }
                 cfg_slider(&mut body, &mut self.dirty, "rk_gate_thr", &mut self.config.gate_threshold_db, -70.0..=-10.0, -42.0, "Порог гейта", "dB", bw, slot);
+                if self.config.mic_profile.calibrated && self.config.mic_profile.lock_to_presets {
+                    if self.config.input_gain_db != prev_profile_gain {
+                        self.config.mic_profile.input_gain_db = self.config.input_gain_db;
+                    }
+                    if self.config.noise_mix != prev_profile_mix {
+                        self.config.mic_profile.rnnoise_mix = self.config.noise_mix;
+                    }
+                    if self.config.hp_freq != prev_profile_hp {
+                        self.config.mic_profile.high_pass_hz = self.config.hp_freq;
+                    }
+                    if self.config.gate_threshold_db != prev_profile_gate {
+                        self.config.mic_profile.gate_open_db = self.config.gate_threshold_db;
+                        self.config.mic_profile.gate_close_db = self.config.gate_threshold_db - 6.0;
+                    }
+                }
                 let (mrect, _mr) = body.allocate_exact_size(egui::vec2(bw, 24.0), egui::Sense::hover());
                 let mp = body.painter();
                 mp.text(egui::pos2(mrect.left(), mrect.center().y), egui::Align2::LEFT_CENTER, "Вход", egui::FontId::proportional(11.0), C_MUTED);
@@ -2502,6 +2556,26 @@ impl VoiceApp {
                         self.meters.calib_command.store(2, Ordering::Relaxed);
                     } else {
                         self.meters.calib_command.store(1, Ordering::Relaxed);
+                    }
+                }
+                {
+                    let mut lock = self.config.mic_profile.lock_to_presets;
+                    body.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing = egui::vec2(8.0, 0.0);
+                        module_switch(ui, &mut lock);
+                        let (lrect, _lr) = ui.allocate_exact_size(egui::vec2(220.0, 21.0), egui::Sense::hover());
+                        ui.painter().with_clip_rect(lrect).text(lrect.left_center(), egui::Align2::LEFT_CENTER, "Держать для всех пресетов", egui::FontId::proportional(12.5), C_WHITE);
+                    });
+                    if lock != self.config.mic_profile.lock_to_presets {
+                        self.config.mic_profile.lock_to_presets = lock;
+                        if lock && self.config.mic_profile.calibrated {
+                            let prof = self.config.mic_profile.clone();
+                            self.config.input_gain_db = prof.input_gain_db.clamp(-24.0, 36.0);
+                            self.config.gate_threshold_db = prof.gate_open_db.clamp(-70.0, -10.0);
+                            self.config.noise_mix = prof.rnnoise_mix.clamp(0.0, 1.0);
+                            self.config.hp_freq = self.config.hp_freq.max(prof.high_pass_hz.clamp(20.0, 500.0));
+                        }
+                        self.touch();
                     }
                 }
                 if calib_status == 4 {
