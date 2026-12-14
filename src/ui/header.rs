@@ -345,7 +345,24 @@ impl VoiceApp {
             } else {
                 self.config.output_device.clone()
             };
-            if device_combo(child, "hdr_out_dev", &mut out_display, &out_list, "VB-CABLE", "Выход: ", selector_width) {
+            let badge_w = 36.0;
+            let combo_w = (selector_width - badge_w - 6.0).max(24.0);
+            let out_changed = device_combo(child, "hdr_out_dev", &mut out_display, &out_list, "VB-CABLE", "Выход: ", combo_w);
+            let (badge_rect, _badge_resp) = child.allocate_exact_size(egui::vec2(badge_w, 20.0), egui::Sense::hover());
+            let (badge_text, badge_fill, badge_fg): (&str, egui::Color32, egui::Color32) = if self.engine.main_output_mode.starts_with("Exclusive") {
+                ("EXC", rgba(74, 222, 128, 52), egui::Color32::from_rgb(74, 222, 128))
+            } else if self.engine.main_output_mode.starts_with("VBAN ->") {
+                ("VBAN", rgba(56, 189, 248, 52), egui::Color32::from_rgb(56, 189, 248))
+            } else if self.engine.main_output_mode == "Shared" {
+                ("SHR", rgba(255, 255, 255, 16), C_MUTED)
+            } else {
+                ("—", rgba(255, 255, 255, 10), C_MUTED)
+            };
+            let bp = child.painter();
+            bp.rect_filled(badge_rect, 6.0, badge_fill);
+            bp.rect_stroke(badge_rect, 6.0, egui::Stroke::new(1.0, rgba(255, 255, 255, 22)), egui::StrokeKind::Inside);
+            bp.text(badge_rect.center(), egui::Align2::CENTER_CENTER, badge_text, egui::FontId::monospace(10.0), badge_fg);
+            if out_changed {
                 if out_display.as_deref() == Some(crate::audio::VBAN_DISPLAY_NAME) {
                     self.config.output_device = Some(crate::audio::VBAN_CONFIG_KEY.to_string());
                 } else {

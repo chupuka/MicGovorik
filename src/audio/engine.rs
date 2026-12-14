@@ -1,4 +1,4 @@
-use super::devices::{find_input_device, find_main_output_device, find_monitor_output_device, input_candidates, is_vbcable_input_device, output_candidates, same_endpoint};
+use super::devices::{find_input_device, find_main_output_device, find_monitor_output_device, input_candidates, output_candidates, same_endpoint};
 use super::streams::{build_input_f32, build_input_i16, build_output_by_fmt};
 use super::{dsp_loop, drain_cons, Pacing};
 use crate::soundpad::PadControl;
@@ -201,7 +201,6 @@ impl AudioEngine {
             Some(dev) => {
                 let dev_name = dev.to_string();
                 let mut exclusive_done = false;
-                if is_vbcable_input_device(&dev_name) {
                     let endpoint_id = dev.id().map(|d| d.id().to_string()).unwrap_or_default();
                     let out_rb = HeapRb::<f32>::new(OUT_CAPACITY);
                     let (prod_candidate, cons_candidate) = out_rb.split();
@@ -220,7 +219,6 @@ impl AudioEngine {
                             out_note = format!(" · выход Shared, Exclusive недоступен: {reason}");
                         }
                     }
-                }
                 if !exclusive_done {
                     let mut last_err = String::from("нет подходящих конфигураций устройства");
                     for (cfg, fmt) in output_candidates(&dev) {

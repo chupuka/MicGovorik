@@ -267,11 +267,17 @@
         }
         for rate in [48000u32, 44100u32] {
             candidates.push(extensible_format(channels_hint, rate, 32, 32, true));
-            candidates.push(plain_format(1, channels_hint, rate, 16));
             candidates.push(extensible_format(channels_hint, rate, 32, 32, false));
             candidates.push(extensible_format(channels_hint, rate, 32, 24, false));
-            candidates.push(plain_format(1, channels_hint, rate, 24));
+            candidates.push(plain_format(1, channels_hint, rate, 16));
             candidates.push(plain_format(1, channels_hint, rate, 32));
+            candidates.push(plain_format(1, channels_hint, rate, 24));
+        }
+        let mut default_period: i64 = 0;
+        let mut minimum_period: i64 = 0;
+        let _ = unsafe { client.GetDevicePeriod(Some(&mut default_period), Some(&mut minimum_period)) };
+        if default_period <= 0 {
+            default_period = 100_000;
         }
         let mut chosen: Option<Vec<u8>> = None;
         let mut chosen_info: Option<ExInfo> = None;
@@ -301,7 +307,7 @@
                 Some(i) => i,
                 None => continue,
             };
-            match unsafe { client.Initialize(AUDCLNT_SHAREMODE_EXCLUSIVE, AUDCLNT_STREAMFLAGS_EVENTCALLBACK, 0, 0, candidate.as_ptr() as *const WAVEFORMATEX, None) } {
+            match unsafe { client.Initialize(AUDCLNT_SHAREMODE_EXCLUSIVE, AUDCLNT_STREAMFLAGS_EVENTCALLBACK, default_period, 0, candidate.as_ptr() as *const WAVEFORMATEX, None) } {
                 Ok(()) => {
                     chosen = Some(candidate);
                     chosen_info = Some(info);
