@@ -355,11 +355,15 @@ impl BrickwallLimiter {
 pub(super) struct Distortion {
     cur_drive: f32,
     cur_mix: f32,
+    lp: DirectForm1<f32>,
+    dc: f32,
 }
 
 impl Distortion {
     pub(super) fn new() -> Self {
-        Self { cur_drive: 0.5, cur_mix: 0.8 }
+        let fs = Hertz::<f32>::from_hz(SAMPLE_RATE as f32).unwrap();
+        let lp_c = Coefficients::<f32>::from_params(Type::LowPass, fs, Hertz::<f32>::from_hz(6800.0_f32).unwrap(), Q_BUTTERWORTH_F32).unwrap_or(IDENTITY);
+        Self { cur_drive: 0.5, cur_mix: 0.8, lp: DirectForm1::new(lp_c), dc: 0.0 }
     }
 
     pub(super) fn process(&mut self, x: f32, enabled: bool, mode: f32, drive: f32, mix: f32) -> f32 {
@@ -372,18 +376,33 @@ impl Distortion {
         }
         self.cur_drive += (drive.clamp(0.0, 1.0) - self.cur_drive) * 0.002;
         self.cur_mix += (mix.clamp(0.0, 1.0) - self.cur_mix) * 0.002;
-        let g = 1.0 + self.cur_drive * 24.0;
-        let wet = match m {
-            1 => (g * x).tanh() * 0.85,
-            2 => (g * x * 0.6).clamp(-1.0, 1.0),
-            3 => {
-                let t = (g * x * 0.5).rem_euclid(4.0) - 2.0;
-                let a = t.abs();
-                let folded = if a <= 1.0 { t } else if t >= 0.0 { 2.0 - a } else { a - 2.0 };
-                folded * 0.8
+        let d = self.cur_drive;
+        let pre_gain = 1.5 + d.powf(1.3) * 22.0;
+        let a = x * pre_gain;
+        let mut wet = match m {
+            1 => {
+                let bias = 0.06 + 0.09 * d;
+                ((a + bias).tanh() - bias.tanh()) * 1.08
             }
-            _ => (g * x).abs().min(1.0) * 0.8,
+            2 => (a * 0.58).clamp(-0.85, 0.85) * 1.1764706,
+            3 => (a * 1.9).sin() * 0.92,
+            4 => {
+                let rect = (a * 0.55).abs().min(1.0);
+                self.dc += (rect - self.dc) * 0.002;
+                (rect - self.dc) * 2.1
+            }
+            _ => x,
         };
+        let base = match m {
+            1 => 0.82,
+            2 => 0.64,
+            3 => 0.78,
+            4 => 1.02,
+            _ => 1.0,
+        };
+        wet *= base / (1.0 + d * 0.35);
+        wet = wet.clamp(-1.0, 1.0);
+        let wet = self.lp.run(wet).clamp(-1.0, 1.0);
         x * (1.0 - self.cur_mix) + wet * self.cur_mix
     }
 }
@@ -391,11 +410,14 @@ impl Distortion {
 pub(super) struct Bitcrusher {
     held: f32,
     counter: u32,
+    lp: DirectForm1<f32>,
 }
 
 impl Bitcrusher {
     pub(super) fn new() -> Self {
-        Self { held: 0.0, counter: 0 }
+        let fs = Hertz::<f32>::from_hz(SAMPLE_RATE as f32).unwrap();
+        let lp_c = Coefficients::<f32>::from_params(Type::LowPass, fs, Hertz::<f32>::from_hz(4500.0_f32).unwrap(), Q_BUTTERWORTH_F32).unwrap_or(IDENTITY);
+        Self { held: 0.0, counter: 0, lp: DirectForm1::new(lp_c) }
     }
 
     pub(super) fn process(&mut self, x: f32, enabled: bool, bits: f32, downsample: f32) -> f32 {
@@ -413,7 +435,7 @@ impl Bitcrusher {
         if self.counter >= ds {
             self.counter = 0;
         }
-        self.held
+        self.lp.run(self.held)
     }
 }
 

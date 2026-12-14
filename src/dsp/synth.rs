@@ -4,7 +4,6 @@ use biquad::{Biquad as _, Coefficients, DirectForm1, Hertz, Type};
 
 const TRACK_BUF: usize = 960;
 const KS_MAX: usize = 2048;
-const OSC_DETUNE: [f64; 3] = [1.0, 1.00405, 0.99712];
 const NOTE_NAMES: [&str; 12] = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"];
 
 fn make_bandpass(freq: f32) -> DirectForm1<f32> {
@@ -46,6 +45,14 @@ pub(super) struct VoiceSynth {
     ks_len: usize,
     ks_lcg: u32,
     ks_midi: i32,
+    osc_lp: f32,
+    pulse_level: f32,
+    fm_boost: f32,
+    fm_prev_env: f32,
+    ks_prev_env: f32,
+    ks_cooldown: u32,
+    ks_age: u32,
+    synth_lp: f32,
 }
 
 impl VoiceSynth {
@@ -84,6 +91,14 @@ impl VoiceSynth {
             ks_len: 96,
             ks_lcg: 22222,
             ks_midi: -1,
+            osc_lp: 0.0,
+            pulse_level: 0.0,
+            fm_boost: 0.0,
+            fm_prev_env: 0.0,
+            ks_prev_env: 0.0,
+            ks_cooldown: 0,
+            ks_age: 0,
+            synth_lp: 0.0,
         }
     }
 
@@ -149,25 +164,39 @@ impl VoiceSynth {
             return;
         }
         let rms = (acc / TRACK_BUF as f32).sqrt();
-        if !gate_open || rms <= 0.01 || self.env < 0.015 {
+        if !gate_open || rms <= 0.006 || self.env < 0.008 {
             self.hold_step();
             return;
         }
         let mut best_lag = 0usize;
         let mut best_score = -1.0f32;
-        for lag in 48..=480usize {
+        for lag in 40..=600usize {
             let score = self.corr_at(lag);
             if score > best_score {
                 best_score = score;
                 best_lag = lag;
             }
         }
-        if best_score <= 0.65 || best_lag == 0 {
+        if best_score <= 0.60 || best_lag == 0 {
             self.hold_step();
             return;
         }
-        let s_prev = if best_lag > 48 { self.corr_at(best_lag - 1) } else { best_score };
-        let s_next = if best_lag < 480 { self.corr_at(best_lag + 1) } else { best_score };
+        let peak_threshold = best_score * 0.92;
+        for lag in 41..600usize {
+            let score = self.corr_at(lag);
+            if score < peak_threshold {
+                continue;
+            }
+            let prev = self.corr_at(lag - 1);
+            let next = self.corr_at(lag + 1);
+            if score >= prev && score >= next {
+                best_lag = lag;
+                best_score = score;
+                break;
+            }
+        }
+        let s_prev = if best_lag > 40 { self.corr_at(best_lag - 1) } else { best_score };
+        let s_next = if best_lag < 600 { self.corr_at(best_lag + 1) } else { best_score };
         let denom = s_prev - 2.0 * best_score + s_next;
         let mut shift = 0.0f32;
         if denom.abs() > 1.0e-12 {
@@ -181,51 +210,64 @@ impl VoiceSynth {
         let midi = 69.0 + 12.0 * (freq / 440.0).log2();
         if self.cand_count > 0 && (midi - self.cand_midi).abs() <= 0.35 {
             self.cand_count = self.cand_count.saturating_add(1);
+            self.cand_midi = self.cand_midi * 0.7 + midi * 0.3;
         } else {
             self.cand_midi = midi;
             self.cand_count = 1;
         }
-        if self.cand_count >= 3 {
+        if self.cand_count >= 2 || (self.voiced && (midi - self.held_midi).abs() <= 1.0) {
             self.held_midi = midi;
-            self.hold_frames = 12;
+            self.hold_frames = 20;
             self.voiced = true;
             self.freq_hz = midi_to_freq(self.held_midi);
-        } else {
+        } else if self.hold_frames > 0 {
             self.hold_step();
+        } else {
+            self.voiced = false;
+            self.freq_hz = 0.0;
         }
     }
 
     fn osc3_process(&mut self, env_gain: f32) -> f32 {
         let f = self.cur_freq;
-        let mut sum = 0.0f32;
-        for i in 0..3usize {
-            let det = OSC_DETUNE[i];
-            self.osc_phases[i] = (self.osc_phases[i] + f * det / SAMPLE_RATE as f64).rem_euclid(1.0);
-            let p = self.osc_phases[i] as f32;
-            let saw = 2.0 * p - 1.0;
-            let tri = if p < 0.5 { 4.0 * p - 1.0 } else { 3.0 - 4.0 * p };
-            sum += 0.7 * saw + 0.3 * tri;
-        }
-        self.sub_phase = (self.sub_phase + f * 0.5 / SAMPLE_RATE as f64).rem_euclid(1.0);
-        let sub = (2.0 * std::f64::consts::PI * self.sub_phase).sin() as f32;
-        let y = (sum * 0.32 + sub * 0.35) * env_gain;
-        (y * 1.2).tanh() * 0.8
+        let sr = SAMPLE_RATE as f64;
+        self.osc_phases[0] = (self.osc_phases[0] + f / sr).rem_euclid(1.0);
+        let saw = 2.0 * self.osc_phases[0] as f32 - 1.0;
+        self.osc_phases[1] = (self.osc_phases[1] + f * 1.0035 / sr).rem_euclid(1.0);
+        let pulse = if self.osc_phases[1] < 0.30 { 1.0f32 } else { -1.0f32 };
+        self.osc_phases[2] = (self.osc_phases[2] + f * 0.9965 / sr).rem_euclid(1.0);
+        let saw2 = 2.0 * self.osc_phases[2] as f32 - 1.0;
+        self.sub_phase = (self.sub_phase + f * 0.5 / sr).rem_euclid(1.0);
+        let sub = (2.0 * std::f64::consts::TAU * self.sub_phase).sin() as f32;
+        let mixed = saw * 0.42 + pulse * 0.30 + saw2 * 0.28 + sub * 0.38;
+        self.osc_lp += 0.48 * (mixed - self.osc_lp);
+        (self.osc_lp * 1.15).tanh() * 0.82 * env_gain
     }
 
     fn ks_process(&mut self, x: f32, env_gain: f32) -> f32 {
+        if self.ks_cooldown > 0 {
+            self.ks_cooldown -= 1;
+        }
+        self.ks_age = self.ks_age.saturating_add(1);
+        let attack = env_gain > 0.32 && self.ks_prev_env <= 0.32;
+        self.ks_prev_env = env_gain;
         if self.voiced && self.freq_hz > 0.0 {
             let midi = (69.0 + 12.0 * (self.freq_hz / 440.0).log2()).round() as i32;
-            if midi != self.ks_midi {
+            let note_changed = midi != self.ks_midi;
+            if attack || (note_changed && env_gain > 0.30 && self.ks_cooldown == 0) || (env_gain > 0.45 && self.ks_age > 24000 && self.ks_cooldown == 0) {
                 self.ks_midi = midi;
                 let f = midi_to_freq(midi as f32).max(20.0);
                 let len = (SAMPLE_RATE as f32 / f).round().clamp(2.0, KS_MAX as f32) as usize;
                 self.ks_len = len.max(2);
                 self.ks_pos = 0;
+                let burst = 0.35 + 0.95 * env_gain;
                 for i in 0..self.ks_len {
                     self.ks_lcg = self.ks_lcg.wrapping_mul(1664525).wrapping_add(1013904223);
                     let noise = ((self.ks_lcg >> 8) as f32) / 16777215.0 * 2.0 - 1.0;
-                    self.ks_line[i] = noise * env_gain * 1.2;
+                    self.ks_line[i] = noise * burst;
                 }
+                self.ks_cooldown = 2400;
+                self.ks_age = 0;
             }
         }
         let len = self.ks_len.max(2);
@@ -235,34 +277,56 @@ impl VoiceSynth {
         let idx = self.ks_pos;
         let cur = self.ks_line[idx];
         let next = self.ks_line[(idx + 1) % len];
-        let damp = (0.998 - (self.cur_freq as f32 / 8000.0) * 0.004).clamp(0.990, 0.998);
-        self.ks_line[idx] = 0.5 * (cur + next) * damp + x * 0.18;
+        let f = self.cur_freq.max(20.0) as f32;
+        let tau = (12000.0 / f * 0.25).clamp(0.08, 0.8);
+        let damp = (-1.0 / (SAMPLE_RATE as f32 * tau)).exp();
+        self.ks_line[idx] = 0.5 * (cur + next) * damp + x * 0.035;
         self.ks_pos = (idx + 1) % len;
-        (cur * 1.6).clamp(-1.0, 1.0)
+        (cur * 1.5).clamp(-1.0, 1.0) * (0.30 + 0.70 * env_gain)
     }
 
     fn fm_process(&mut self, env_gain: f32) -> f32 {
+        let attack = (env_gain - self.fm_prev_env).max(0.0);
+        self.fm_prev_env = env_gain;
+        self.fm_boost = (self.fm_boost * 0.999 + attack * 2.5).min(1.0);
         let f = self.cur_freq;
-        self.fm_mod_phase = (self.fm_mod_phase + f * 1.41 / SAMPLE_RATE as f64).rem_euclid(1.0);
-        self.fm_car_phase = (self.fm_car_phase + f / SAMPLE_RATE as f64).rem_euclid(1.0);
-        let index = f64::from(env_gain) * 5.0;
-        let y = (2.0 * std::f64::consts::PI * self.fm_car_phase + index * (2.0 * std::f64::consts::PI * self.fm_mod_phase).sin()).sin() as f32;
-        (y * 1.8).tanh() * env_gain
+        let sr = SAMPLE_RATE as f64;
+        self.fm_mod_phase = (self.fm_mod_phase + f * 1.4142135 / sr).rem_euclid(1.0);
+        self.fm_car_phase = (self.fm_car_phase + f / sr).rem_euclid(1.0);
+        let index = 0.7 + f64::from(env_gain) * 5.5 + f64::from(self.fm_boost) * 3.0;
+        let y = (2.0 * std::f64::consts::TAU * self.fm_car_phase + index * (2.0 * std::f64::consts::TAU * self.fm_mod_phase).sin()).sin() as f32;
+        y * 0.72 * (0.35 + 0.65 * env_gain)
     }
 
     fn pulse_process(&mut self, env_gain: f32) -> f32 {
-        self.pulse_phase = (self.pulse_phase + self.cur_freq / SAMPLE_RATE as f64).rem_euclid(1.0);
-        let osc = if self.pulse_phase < 0.25 { 1.0 } else { -1.0 };
-        let y = osc * env_gain * 0.85;
-        (y * 8.0).round() / 8.0
+        let target = env_gain * 0.62;
+        let coeff = if target > self.pulse_level { 0.03 } else { 0.003 };
+        self.pulse_level += (target - self.pulse_level) * coeff;
+        let f = if self.voiced && self.freq_hz > 0.0 {
+            let midi = (69.0 + 12.0 * (self.freq_hz / 440.0).log2()).round();
+            f64::from(midi_to_freq(midi))
+        } else {
+            self.cur_freq
+        };
+        self.pulse_phase = (self.pulse_phase + f / SAMPLE_RATE as f64).rem_euclid(1.0);
+        if self.pulse_phase < 0.25 {
+            self.pulse_level
+        } else {
+            -self.pulse_level
+        }
     }
 
-    pub(super) fn process(&mut self, x: f32, enabled: bool, mode: f32, timbre: f32, root_semi: f32) -> f32 {
+    fn synth_output(&mut self, y: f32) -> f32 {
+        self.synth_lp += 0.57 * (y - self.synth_lp);
+        (self.synth_lp * 1.25).tanh() * 0.82
+    }
+
+    pub(super) fn process(&mut self, x: f32, enabled: bool, mode: f32, timbre: f32, root_semi: f32, synth_mix: f32) -> f32 {
         let a = x.abs();
         if a > self.env {
             self.env = a;
         } else {
-            self.env *= 0.9992;
+            self.env *= 0.99975;
         }
         self.buf[self.pos] = x;
         self.pos = (self.pos + 1) % TRACK_BUF;
@@ -276,7 +340,11 @@ impl VoiceSynth {
         if m <= 0 {
             return x;
         }
-        let env_gain = (self.env * 2.4).clamp(0.0, 1.0);
+        let mut env_gain = (self.env * 3.0).clamp(0.0, 1.0);
+        if self.voiced {
+            env_gain = env_gain.max(0.22);
+        }
+        let synth_mix = synth_mix.clamp(0.0, 1.0);
         match m {
             1 => {
                 if self.voiced && self.freq_hz > 0.0 {
@@ -293,11 +361,24 @@ impl VoiceSynth {
                     let target = midi_to_freq(midi.round()) as f64;
                     self.cur_freq += (target - self.cur_freq) * 0.002;
                 }
-                match timbre.round() as i32 {
+                let raw = match timbre.round() as i32 {
                     1 => self.ks_process(x, env_gain),
                     2 => self.fm_process(env_gain),
                     3 => self.pulse_process(env_gain),
                     _ => self.osc3_process(env_gain),
+                };
+                let raw = self.synth_output(raw);
+                if synth_mix >= 0.999 {
+                    raw
+                } else {
+                    let dry = if self.voiced && self.freq_hz > 0.0 {
+                        let midi = 69.0 + 12.0 * (self.freq_hz / 440.0).log2();
+                        let shift = (midi.round() - midi).clamp(-6.0, 6.0);
+                        self.shifter.process(x, true, shift, 1.0)
+                    } else {
+                        x
+                    };
+                    dry * (1.0 - synth_mix) + raw * synth_mix
                 }
             }
             4 => {
@@ -326,7 +407,12 @@ impl VoiceSynth {
                     }
                     sum += (2.0 * std::f64::consts::PI * self.chord_phases[i]).sin() as f32 * self.band_env[i] * 3.0;
                 }
-                (sum * 0.35).clamp(-1.0, 1.0) * (0.35 + 0.65 * env_gain)
+                let voc = self.synth_output((sum * 0.35).clamp(-1.0, 1.0) * (0.35 + 0.65 * env_gain));
+                if synth_mix >= 0.999 {
+                    voc
+                } else {
+                    x * (1.0 - synth_mix) + voc * synth_mix
+                }
             }
             _ => x,
         }

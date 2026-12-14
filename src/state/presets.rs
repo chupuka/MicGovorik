@@ -34,146 +34,228 @@ pub fn save_user_presets(presets: &[UserPreset]) -> std::io::Result<()> {
 }
 
 pub fn factory_presets() -> Vec<(&'static str, Config, PresetCategory)> {
-    let mut rovny = Config::default();
-    rovny.mid_gain_db = 0.0;
-    rovny.lowmid_enabled = false;
-    rovny.presence_enabled = false;
-    rovny.comp_ratio = 2.0;
-    let mut dictor = Config::default();
-    dictor.low_shelf_gain_db = 3.0;
-    dictor.lowmid_enabled = true; dictor.lowmid_freq = 250.0; dictor.lowmid_gain_db = -2.0;
-    dictor.mid_gain_db = 0.0;
-    dictor.presence_enabled = true; dictor.presence_freq = 3500.0; dictor.presence_gain_db = 2.5;
-    dictor.high_shelf_gain_db = 1.5;
-    dictor.comp_ratio = 3.5; dictor.comp_makeup_db = 2.0;
-    dictor.comp_attack_ms = 8.0; dictor.comp_release_ms = 180.0;
-    let mut teply = Config::default();
-    teply.low_shelf_gain_db = 2.5;
-    teply.lowmid_enabled = true; teply.lowmid_freq = 250.0; teply.lowmid_gain_db = 2.0;
-    teply.mid_gain_db = 0.0;
-    teply.presence_enabled = true; teply.presence_freq = 3500.0; teply.presence_gain_db = 0.5;
-    teply.high_shelf_gain_db = -1.5;
-    teply.comp_ratio = 2.5; teply.comp_makeup_db = 1.0;
-    let mut chetky = Config::default();
-    chetky.low_shelf_gain_db = -1.0;
-    chetky.lowmid_enabled = true; chetky.lowmid_freq = 250.0; chetky.lowmid_gain_db = -3.0;
-    chetky.mid_gain_db = 0.5;
-    chetky.presence_enabled = true; chetky.presence_freq = 3500.0; chetky.presence_gain_db = 4.0;
-    chetky.high_shelf_gain_db = 2.0;
-    chetky.comp_ratio = 4.0; chetky.comp_makeup_db = 2.0;
-    chetky.comp_attack_ms = 8.0; chetky.comp_release_ms = 150.0;
-    let mut nochnoy = Config::default();
-    nochnoy.low_shelf_gain_db = 1.5;
-    nochnoy.lowmid_enabled = true; nochnoy.lowmid_freq = 250.0; nochnoy.lowmid_gain_db = -1.5;
-    nochnoy.mid_gain_db = 0.0;
-    nochnoy.presence_enabled = true; nochnoy.presence_freq = 3500.0; nochnoy.presence_gain_db = 2.0;
-    nochnoy.comp_threshold_db = -20.0; nochnoy.comp_ratio = 4.5;
-    nochnoy.comp_attack_ms = 5.0; nochnoy.comp_release_ms = 200.0; nochnoy.comp_makeup_db = 2.0;
-    nochnoy.agc_enabled = true; nochnoy.agc_target_db = -12.0;
-    nochnoy.gate_threshold_db = -54.0;
-    let mut radiya = Config::default();
-    radiya.hp_freq = 100.0;
-    radiya.low_shelf_gain_db = -4.0;
-    radiya.lowmid_enabled = true; radiya.lowmid_freq = 250.0; radiya.lowmid_gain_db = 2.0;
-    radiya.mid_gain_db = 3.0;
-    radiya.presence_enabled = true; radiya.presence_freq = 3500.0; radiya.presence_gain_db = -2.0;
-    radiya.high_shelf_gain_db = -8.0;
-    radiya.saturation_enabled = true; radiya.saturation_drive = 0.3; radiya.saturation_mix = 0.4;
-    radiya.radio_enabled = true; radiya.radio_drive = 0.65; radiya.radio_mix = 0.9;
-    radiya.radio_noise = true; radiya.radio_roger = true;
-    radiya.comp_threshold_db = -14.0; radiya.comp_ratio = 6.0;
-    radiya.comp_attack_ms = 3.0; radiya.comp_release_ms = 120.0; radiya.comp_makeup_db = 6.0;
-    radiya.agc_enabled = false;
-    let mut demon = Config::default();
-    demon.pitch_enabled = true; demon.pitch_semitones = -5.0; demon.pitch_mix = 1.0;
-    demon.low_shelf_gain_db = 4.0;
-    demon.lowmid_enabled = false;
-    demon.mid_gain_db = 0.0;
-    demon.presence_enabled = true; demon.presence_freq = 3500.0; demon.presence_gain_db = 3.0;
-    demon.saturation_enabled = true; demon.saturation_drive = 0.45; demon.saturation_mix = 0.65;
-    demon.reverb_enabled = true; demon.reverb_room_size = 0.55; demon.reverb_damping = 0.6; demon.reverb_mix = 0.22;
-    demon.comp_ratio = 4.0; demon.comp_makeup_db = 2.0;
+    let mut studiya = Config::default();
+    studiya.hp_freq = 80.0;
+    studiya.lowmid_enabled = false;
+    studiya.mid_gain_db = 0.5;
+    studiya.presence_enabled = true;
+    studiya.presence_freq = 3500.0;
+    studiya.presence_gain_db = 3.5;
+    studiya.presence_q = 1.0;
+    studiya.high_shelf_gain_db = 0.0;
+    studiya.comp_threshold_db = -20.0;
+    studiya.comp_ratio = 2.5;
+    studiya.comp_attack_ms = 10.0;
+    studiya.comp_release_ms = 160.0;
+    studiya.comp_makeup_db = 1.0;
+    let mut podcast = Config::default();
+    podcast.hp_freq = 70.0;
+    podcast.low_shelf_enabled = true;
+    podcast.low_shelf_freq = 110.0;
+    podcast.low_shelf_gain_db = 4.0;
+    podcast.low_shelf_s = 1.0;
+    podcast.lowmid_enabled = true;
+    podcast.lowmid_freq = 380.0;
+    podcast.lowmid_gain_db = -3.5;
+    podcast.lowmid_q = 1.0;
+    podcast.mid_gain_db = 1.0;
+    podcast.presence_enabled = true;
+    podcast.presence_freq = 3500.0;
+    podcast.presence_gain_db = 1.0;
+    podcast.high_shelf_gain_db = 0.5;
+    podcast.agc_target_db = -13.0;
+    podcast.comp_threshold_db = -16.0;
+    podcast.comp_ratio = 4.0;
+    podcast.comp_attack_ms = 8.0;
+    podcast.comp_release_ms = 180.0;
+    podcast.comp_makeup_db = 2.0;
+    let mut streamer = Config::default();
+    streamer.hp_freq = 80.0;
+    streamer.low_shelf_gain_db = -0.5;
+    streamer.mid_gain_db = 1.5;
+    streamer.presence_enabled = true;
+    streamer.presence_freq = 3500.0;
+    streamer.presence_gain_db = 2.0;
+    streamer.high_shelf_enabled = true;
+    streamer.high_shelf_freq = 8000.0;
+    streamer.high_shelf_gain_db = 4.5;
+    streamer.high_shelf_s = 1.0;
+    streamer.gate_threshold_db = -48.0;
+    streamer.gate_attack_ms = 2.0;
+    streamer.gate_release_ms = 120.0;
+    streamer.comp_threshold_db = -19.0;
+    streamer.comp_ratio = 3.0;
+    streamer.comp_attack_ms = 6.0;
+    streamer.comp_release_ms = 140.0;
+    streamer.comp_makeup_db = 1.5;
+    let mut myagkiy = Config::default();
+    myagkiy.hp_freq = 75.0;
+    myagkiy.low_shelf_freq = 90.0;
+    myagkiy.low_shelf_gain_db = 1.5;
+    myagkiy.mid_gain_db = 0.5;
+    myagkiy.presence_enabled = true;
+    myagkiy.presence_freq = 6500.0;
+    myagkiy.presence_gain_db = -3.5;
+    myagkiy.presence_q = 1.2;
+    myagkiy.high_shelf_gain_db = -1.5;
+    myagkiy.agc_target_db = -15.0;
+    myagkiy.comp_threshold_db = -22.0;
+    myagkiy.comp_ratio = 2.0;
+    myagkiy.comp_attack_ms = 15.0;
+    myagkiy.comp_release_ms = 200.0;
+    myagkiy.comp_makeup_db = 0.5;
     let mut geliy = Config::default();
-    geliy.pitch_enabled = true; geliy.pitch_semitones = 6.0; geliy.pitch_mix = 1.0;
+    geliy.pitch_enabled = true;
+    geliy.pitch_semitones = 5.5;
+    geliy.pitch_mix = 1.0;
+    geliy.hp_freq = 180.0;
+    geliy.low_shelf_enabled = true;
+    geliy.low_shelf_freq = 160.0;
+    geliy.low_shelf_gain_db = -2.0;
     geliy.lowmid_enabled = false;
     geliy.mid_gain_db = 0.0;
-    geliy.presence_enabled = true; geliy.presence_freq = 3500.0; geliy.presence_gain_db = 1.5;
+    geliy.presence_enabled = false;
     geliy.high_shelf_gain_db = -2.0;
-    geliy.comp_threshold_db = -20.0; geliy.comp_ratio = 2.5; geliy.comp_makeup_db = 2.0;
+    geliy.comp_threshold_db = -20.0;
+    geliy.comp_ratio = 2.5;
+    geliy.comp_makeup_db = 1.0;
+    let mut demon = Config::default();
+    demon.pitch_enabled = true;
+    demon.pitch_semitones = -5.0;
+    demon.pitch_mix = 1.0;
+    demon.hp_freq = 90.0;
+    demon.low_shelf_freq = 90.0;
+    demon.low_shelf_gain_db = 2.0;
+    demon.lowmid_enabled = false;
+    demon.mid_gain_db = 0.0;
+    demon.presence_enabled = false;
+    demon.distortion_enabled = true;
+    demon.distortion_mode = 1.0;
+    demon.distortion_drive = 0.30;
+    demon.distortion_mix = 0.55;
+    demon.reverb_enabled = true;
+    demon.reverb_room_size = 0.45;
+    demon.reverb_damping = 0.75;
+    demon.reverb_mix = 0.25;
+    demon.comp_ratio = 3.0;
+    demon.comp_makeup_db = 1.0;
+    demon.output_gain_db = -1.0;
+    let mut radiya = Config::default();
+    radiya.agc_enabled = false;
+    radiya.hp_freq = 160.0;
+    radiya.low_shelf_enabled = true;
+    radiya.low_shelf_freq = 450.0;
+    radiya.low_shelf_gain_db = -14.0;
+    radiya.low_shelf_s = 1.0;
+    radiya.lowmid_enabled = false;
+    radiya.mid_enabled = true;
+    radiya.mid_freq = 1500.0;
+    radiya.mid_gain_db = 5.0;
+    radiya.mid_q = 1.1;
+    radiya.presence_enabled = true;
+    radiya.presence_freq = 3500.0;
+    radiya.presence_gain_db = -4.0;
+    radiya.high_shelf_enabled = true;
+    radiya.high_shelf_freq = 2700.0;
+    radiya.high_shelf_gain_db = -14.0;
+    radiya.high_shelf_s = 1.0;
+    radiya.distortion_enabled = true;
+    radiya.distortion_mode = 2.0;
+    radiya.distortion_drive = 0.25;
+    radiya.distortion_mix = 0.70;
+    radiya.bitcrush_enabled = true;
+    radiya.bitcrush_bits = 10.0;
+    radiya.bitcrush_downsample = 2.0;
+    radiya.comp_threshold_db = -16.0;
+    radiya.comp_ratio = 4.0;
+    radiya.comp_attack_ms = 5.0;
+    radiya.comp_release_ms = 140.0;
+    radiya.comp_makeup_db = 1.0;
+    radiya.output_gain_db = -2.0;
+    let mut kiborg = Config::default();
+    kiborg.agc_enabled = false;
+    kiborg.pitch_enabled = true;
+    kiborg.pitch_semitones = -1.0;
+    kiborg.pitch_mix = 0.9;
+    kiborg.hp_freq = 100.0;
+    kiborg.low_shelf_gain_db = -2.0;
+    kiborg.ringmod_enabled = true;
+    kiborg.ringmod_freq = 55.0;
+    kiborg.ringmod_mix = 0.40;
+    kiborg.reverb_enabled = true;
+    kiborg.reverb_room_size = 0.15;
+    kiborg.reverb_damping = 0.15;
+    kiborg.reverb_mix = 0.30;
+    kiborg.comp_ratio = 3.0;
+    kiborg.comp_makeup_db = 1.0;
+    kiborg.output_gain_db = -1.0;
     let mut stadion = Config::default();
+    stadion.hp_freq = 240.0;
+    stadion.low_shelf_enabled = true;
+    stadion.low_shelf_freq = 200.0;
+    stadion.low_shelf_gain_db = -4.0;
     stadion.lowmid_enabled = false;
-    stadion.mid_gain_db = 0.0;
-    stadion.presence_enabled = true; stadion.presence_freq = 3500.0; stadion.presence_gain_db = 2.0;
-    stadion.reverb_enabled = true; stadion.reverb_room_size = 0.7; stadion.reverb_damping = 0.5; stadion.reverb_mix = 0.38;
-    stadion.comp_ratio = 3.0; stadion.comp_makeup_db = 2.0;
+    stadion.presence_enabled = false;
+    stadion.reverb_enabled = true;
+    stadion.reverb_room_size = 0.85;
+    stadion.reverb_damping = 0.45;
+    stadion.reverb_mix = 0.42;
+    stadion.comp_ratio = 2.5;
+    stadion.comp_makeup_db = 1.0;
+    let mut eightbit = Config::default();
+    eightbit.synth_enabled = true;
+    eightbit.synth_mode = 2.0;
+    eightbit.synth_timbre = 3.0;
+    eightbit.synth_mix = 1.0;
+    eightbit.bitcrush_enabled = true;
+    eightbit.bitcrush_bits = 5.0;
+    eightbit.bitcrush_downsample = 4.0;
+    eightbit.comp_threshold_db = -20.0;
+    eightbit.comp_ratio = 2.0;
+    eightbit.comp_makeup_db = 0.0;
+    eightbit.output_gain_db = -1.0;
     let mut autotune_lead = Config::default();
     autotune_lead.synth_enabled = true;
-    autotune_lead.synth_mode = 1.0;
-    autotune_lead.distortion_enabled = true;
-    autotune_lead.distortion_mode = 1.0;
-    autotune_lead.distortion_drive = 0.3;
-    autotune_lead.distortion_mix = 0.25;
+    autotune_lead.synth_mode = 2.0;
+    autotune_lead.synth_timbre = 0.0;
+    autotune_lead.synth_mix = 0.45;
+    autotune_lead.comp_threshold_db = -19.0;
     autotune_lead.comp_ratio = 3.0;
-    autotune_lead.comp_makeup_db = 2.0;
-    let mut eightbit_synth = Config::default();
-    eightbit_synth.synth_enabled = true;
-    eightbit_synth.synth_mode = 2.0;
-    eightbit_synth.synth_timbre = 3.0;
-    eightbit_synth.bitcrush_enabled = true;
-    eightbit_synth.bitcrush_bits = 8.0;
-    eightbit_synth.bitcrush_downsample = 4.0;
-    eightbit_synth.distortion_enabled = true;
-    eightbit_synth.distortion_mode = 2.0;
-    eightbit_synth.distortion_drive = 0.5;
-    eightbit_synth.distortion_mix = 0.3;
-    eightbit_synth.reverb_enabled = true;
-    eightbit_synth.reverb_room_size = 0.3;
-    eightbit_synth.reverb_damping = 0.5;
-    eightbit_synth.reverb_mix = 0.15;
-    let mut hell_foldback = Config::default();
-    hell_foldback.distortion_enabled = true;
-    hell_foldback.distortion_mode = 3.0;
-    hell_foldback.distortion_drive = 0.9;
-    hell_foldback.distortion_mix = 1.0;
-    hell_foldback.bitcrush_enabled = true;
-    hell_foldback.bitcrush_bits = 6.0;
-    hell_foldback.bitcrush_downsample = 2.0;
-    hell_foldback.saturation_enabled = true;
-    hell_foldback.saturation_drive = 0.7;
-    hell_foldback.saturation_mix = 0.7;
-    hell_foldback.ringmod_enabled = true;
-    hell_foldback.ringmod_freq = 110.0;
-    hell_foldback.ringmod_mix = 0.35;
-    hell_foldback.comp_ratio = 6.0;
-    hell_foldback.comp_makeup_db = 4.0;
-    hell_foldback.agc_enabled = false;
-    let mut kiborg = Config::default();
-    kiborg.low_shelf_gain_db = -2.0;
-    kiborg.lowmid_enabled = true; kiborg.lowmid_freq = 250.0; kiborg.lowmid_gain_db = -3.0;
-    kiborg.mid_gain_db = 2.0;
-    kiborg.presence_enabled = true; kiborg.presence_freq = 3500.0; kiborg.presence_gain_db = 1.0;
-    kiborg.high_shelf_gain_db = -4.0;
-    kiborg.distortion_enabled = true; kiborg.distortion_mode = 2.0;
-    kiborg.distortion_drive = 0.6; kiborg.distortion_mix = 0.45;
-    kiborg.bitcrush_enabled = true; kiborg.bitcrush_bits = 10.0; kiborg.bitcrush_downsample = 2.0;
-    kiborg.ringmod_enabled = true; kiborg.ringmod_freq = 75.0; kiborg.ringmod_mix = 0.4;
-    kiborg.synth_enabled = true; kiborg.synth_mode = 4.0; kiborg.synth_root = 0.0;
-    kiborg.comp_ratio = 5.0; kiborg.comp_makeup_db = 4.0;
-    kiborg.agc_enabled = false;
+    autotune_lead.comp_makeup_db = 1.0;
+    autotune_lead.output_gain_db = -1.0;
+    let mut hell_synth = Config::default();
+    hell_synth.agc_enabled = false;
+    hell_synth.hp_freq = 90.0;
+    hell_synth.pitch_enabled = true;
+    hell_synth.pitch_semitones = -4.0;
+    hell_synth.pitch_mix = 0.9;
+    hell_synth.synth_enabled = true;
+    hell_synth.synth_mode = 2.0;
+    hell_synth.synth_timbre = 2.0;
+    hell_synth.synth_mix = 0.50;
+    hell_synth.distortion_enabled = true;
+    hell_synth.distortion_mode = 3.0;
+    hell_synth.distortion_drive = 0.25;
+    hell_synth.distortion_mix = 0.65;
+    hell_synth.comp_threshold_db = -18.0;
+    hell_synth.comp_ratio = 4.0;
+    hell_synth.comp_attack_ms = 8.0;
+    hell_synth.comp_release_ms = 160.0;
+    hell_synth.comp_makeup_db = 0.0;
+    hell_synth.output_gain_db = -3.0;
     let mut presets = vec![
-        ("Ровный", rovny, PresetCategory::Voice),
-        ("Диктор", dictor, PresetCategory::Voice),
-        ("Тёплый", teply, PresetCategory::Voice),
-        ("Чёткий", chetky, PresetCategory::Voice),
-        ("Ночной", nochnoy, PresetCategory::Voice),
-        ("Рация", radiya, PresetCategory::Fun),
-        ("Демон", demon, PresetCategory::Fun),
+        ("Студия", studiya, PresetCategory::Voice),
+        ("Подкаст", podcast, PresetCategory::Voice),
+        ("Стример", streamer, PresetCategory::Voice),
+        ("Мягкий", myagkiy, PresetCategory::Voice),
         ("Гелий", geliy, PresetCategory::Fun),
-        ("Стадион", stadion, PresetCategory::Fun),
-        ("Auto-Tune Lead", autotune_lead, PresetCategory::Fun),
-        ("8-Bit Synth", eightbit_synth, PresetCategory::Fun),
-        ("Hell Foldback", hell_foldback, PresetCategory::Fun),
+        ("Демон", demon, PresetCategory::Fun),
+        ("Рация", radiya, PresetCategory::Fun),
         ("Киборг", kiborg, PresetCategory::Fun),
+        ("Стадион", stadion, PresetCategory::Fun),
+        ("8-Bit", eightbit, PresetCategory::Fun),
+        ("Auto-Tune Lead", autotune_lead, PresetCategory::Fun),
+        ("Hell Synth", hell_synth, PresetCategory::Fun),
     ];
     for (_, cfg, _) in &mut presets {
         if !cfg.pitch_enabled {
@@ -201,6 +283,7 @@ pub fn factory_presets() -> Vec<(&'static str, Config, PresetCategory)> {
         }
         if !cfg.synth_enabled {
             cfg.synth_mode = 0.0;
+            cfg.synth_mix = 1.0;
         }
     }
     presets

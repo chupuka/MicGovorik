@@ -174,7 +174,7 @@ impl Processor {
             x = self.pitch.process(x, p.pitch_enabled, p.pitch_semitones, p.pitch_mix);
             x = self.saturation.process(x, p.saturation_enabled, p.saturation_drive, p.saturation_mix);
             x = self.radio.process(x, p.radio_enabled, p.radio_drive, p.radio_mix, p.radio_noise);
-            x = self.synth.process(x, p.synth_enabled, p.synth_mode, p.synth_timbre, p.synth_root);
+            x = self.synth.process(x, p.synth_enabled, p.synth_mode, p.synth_timbre, p.synth_root, p.synth_mix);
             x = self.distortion.process(x, p.distortion_enabled, p.distortion_mode, p.distortion_drive, p.distortion_mix);
             x = self.bitcrush.process(x, p.bitcrush_enabled, p.bitcrush_bits, p.bitcrush_downsample);
             x = self.ringmod.process(x, p.ringmod_enabled, p.ringmod_freq, p.ringmod_mix);
@@ -271,7 +271,7 @@ mod tests {
             assert_eq!(dist.process(x, false, 1.0, 0.8, 1.0), x);
             assert_eq!(crush.process(x, false, 4.0, 8.0), x);
             assert_eq!(ring.process(x, false, 440.0, 1.0), x);
-            assert_eq!(synth.process(x, false, 2.0, 0.0, 0.0), x);
+            assert_eq!(synth.process(x, false, 2.0, 0.0, 0.0, 1.0), x);
         }
     }
 
@@ -302,5 +302,71 @@ mod tests {
         assert!(settled.iter().all(|l| l.is_finite()));
         let mean: f64 = settled.iter().sum::<f64>() / settled.len() as f64;
         assert!(mean > -32.0 && mean < -8.0, "settled mean={mean}");
+    }
+
+    #[test]
+    fn distortion_modes_bounded_and_rect_dc_blocked() {
+        for mode in 1..=4 {
+            let mut dist = Distortion::new();
+            let mut peak = 0.0f32;
+            let mut sum = 0.0f32;
+            let mut count = 0usize;
+            let mut finite = true;
+            for n in 0..48000usize {
+                let x = 0.5f32 * (2.0 * std::f64::consts::PI * 220.0 * n as f64 / 48_000.0).sin() as f32;
+                let y = dist.process(x, true, mode as f32, 0.25, 1.0);
+                finite = finite && y.is_finite();
+                peak = peak.max(y.abs());
+                if n >= 24000 {
+                    sum += y;
+                    count += 1;
+                }
+            }
+            assert!(finite);
+            assert!(peak <= 1.0, "mode {mode} peak {peak}");
+            assert!(peak > 0.05, "mode {mode} silent");
+            if mode == 4 {
+                let mean = sum / count as f32;
+                assert!(mean.abs() < 0.08, "rect dc {mean}");
+            }
+        }
+    }
+
+    #[test]
+    fn synth_timbres_distinct_and_bounded() {
+        let mut rms_values = [0.0f32; 4];
+        for timbre in 0..4usize {
+            let mut synth = VoiceSynth::new();
+            let mut power = 0.0f32;
+            let mut count = 0usize;
+            let mut peak = 0.0f32;
+            let mut finite = true;
+            let mut voiced_blocks = 0usize;
+            for n in 0..48000usize {
+                let x = 0.4f32 * (2.0 * std::f64::consts::PI * 220.0 * n as f64 / 48_000.0).sin() as f32;
+                let y = synth.process(x, true, 2.0, timbre as f32, 0.0, 1.0);
+                finite = finite && y.is_finite();
+                peak = peak.max(y.abs());
+                if n % 480 == 479 {
+                    synth.track(true);
+                    if synth.freq() > 0.0 {
+                        voiced_blocks += 1;
+                    }
+                }
+                if n >= 12000 {
+                    power += y * y;
+                    count += 1;
+                }
+            }
+            let rms = (power / count as f32).sqrt();
+            rms_values[timbre] = rms;
+            assert!(finite, "timbre {timbre}");
+            assert!(voiced_blocks > 10, "timbre {timbre} voiced_blocks {voiced_blocks}");
+            assert!(peak <= 1.0, "timbre {timbre} peak {peak}");
+        }
+        assert!(rms_values.iter().all(|r| *r > 0.03), "timbre rms values: {rms_values:?}");
+        let max_rms = rms_values.iter().copied().fold(0.0f32, f32::max);
+        let min_rms = rms_values.iter().copied().fold(f32::MAX, f32::min);
+        assert!(max_rms - min_rms > 0.03, "timbres too similar: {rms_values:?}");
     }
 }

@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 
 fn default_agc_target_db() -> f32 { -14.0 }
 
-fn default_voice_preset_name() -> Option<String> { Some(String::from("Ровный")) }
+fn default_voice_preset_name() -> Option<String> { Some(String::from("Студия")) }
 
 fn default_soundpad_pads() -> Vec<crate::soundpad::PadConfig> {
     (0..crate::soundpad::PAD_COUNT).map(crate::soundpad::default_pad).collect()
@@ -23,6 +23,8 @@ fn default_bitcrush_bits() -> f32 { 16.0 }
 fn default_bitcrush_downsample() -> f32 { 1.0 }
 
 fn default_ringmod_freq() -> f32 { 220.0 }
+
+fn default_synth_mix() -> f32 { 1.0 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Config {
@@ -140,6 +142,8 @@ pub struct Config {
     pub synth_root: f32,
     #[serde(default)]
     pub synth_timbre: f32,
+    #[serde(default = "default_synth_mix")]
+    pub synth_mix: f32,
     #[serde(default)]
     pub viz_mode: u32,
     #[serde(default)]
@@ -248,6 +252,7 @@ impl Default for Config {
             synth_mode: 0.0,
             synth_root: 0.0,
             synth_timbre: 0.0,
+            synth_mix: 1.0,
             viz_mode: 0,
             output_gain_db: 0.0,
             monitor_gain_db: 0.0,
@@ -274,7 +279,7 @@ impl Config {
     pub fn sanitized(mut self) -> Self {
         self.input_gain_db = clamp_f(self.input_gain_db, -24.0, 36.0, 0.0);
         self.noise_mix = clamp_f(self.noise_mix, 0.0, 1.0, 1.0);
-        self.hp_freq = clamp_f(self.hp_freq, 40.0, 160.0, 80.0);
+        self.hp_freq = clamp_f(self.hp_freq, 20.0, 500.0, 80.0);
         self.agc_target_db = clamp_f(self.agc_target_db, -24.0, -6.0, -14.0);
         self.low_shelf_gain_db = clamp_f(self.low_shelf_gain_db, -18.0, 18.0, 0.0);
         self.low_shelf_freq = clamp_f(self.low_shelf_freq, 20.0, 20_000.0, 80.0);
@@ -316,6 +321,7 @@ impl Config {
         self.ringmod_freq = clamp_f(self.ringmod_freq, 20.0, 1200.0, 220.0);
         self.ringmod_mix = clamp_f(self.ringmod_mix, 0.0, 1.0, 0.5);
         self.synth_timbre = clamp_f(self.synth_timbre, 0.0, 3.0, 0.0).round();
+        self.synth_mix = clamp_f(self.synth_mix, 0.0, 1.0, 1.0);
         let raw_synth_mode = self.synth_mode.round();
         if raw_synth_mode == 3.0 {
             self.synth_mode = 2.0;

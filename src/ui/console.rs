@@ -11,12 +11,12 @@ impl VoiceApp {
             exp.input_gain_db = p.input_gain_db;
             exp.gate_threshold_db = p.gate_open_db;
             exp.noise_mix = p.rnnoise_mix;
-            exp.hp_freq = exp.hp_freq.clamp(40.0, 160.0).max(p.high_pass_hz);
+            exp.hp_freq = exp.hp_freq.clamp(20.0, 500.0).max(p.high_pass_hz);
         }
         let cfg = &exp;
         let c = &self.config;
         !cfg.monitor_enabled && c.bypass == cfg.bypass && (c.input_gain_db - cfg.input_gain_db.clamp(-24.0, 36.0)).abs() <= 0.05 && c.noise_enabled == cfg.noise_enabled &&
-            (c.noise_mix - cfg.noise_mix.clamp(0.0, 1.0)).abs() <= 0.01 && c.hp_enabled == cfg.hp_enabled && (c.hp_freq - cfg.hp_freq.clamp(40.0, 160.0)).abs() <= 0.05 &&
+            (c.noise_mix - cfg.noise_mix.clamp(0.0, 1.0)).abs() <= 0.01 && c.hp_enabled == cfg.hp_enabled && (c.hp_freq - cfg.hp_freq.clamp(20.0, 500.0)).abs() <= 0.05 &&
             c.agc_enabled == cfg.agc_enabled && (c.agc_target_db - cfg.agc_target_db.clamp(-24.0, -6.0)).abs() <= 0.05 && c.low_shelf_enabled == cfg.low_shelf_enabled &&
             (c.low_shelf_gain_db - cfg.low_shelf_gain_db.clamp(-18.0, 18.0)).abs() <= 0.05 && c.mid_enabled == cfg.mid_enabled &&
             (c.mid_freq - cfg.mid_freq.clamp(20.0, 20_000.0)).abs() <= 0.05 && (c.mid_gain_db - cfg.mid_gain_db.clamp(-18.0, 18.0)).abs() <= 0.05 &&
@@ -33,7 +33,7 @@ impl VoiceApp {
             (c.radio_mix - cfg.radio_mix.clamp(0.0, 1.0)).abs() <= 0.01 && c.radio_noise == cfg.radio_noise && c.radio_roger == cfg.radio_roger && c.reverb_enabled == cfg.reverb_enabled &&
             (c.reverb_room_size - cfg.reverb_room_size.clamp(0.0, 1.0)).abs() <= 0.01 && (c.reverb_damping - cfg.reverb_damping.clamp(0.0, 1.0)).abs() <= 0.01 &&
             (c.reverb_mix - cfg.reverb_mix.clamp(0.0, 1.0)).abs() <= 0.01 && (c.output_gain_db - cfg.output_gain_db.clamp(-30.0, 12.0)).abs() <= 0.05 &&
-            (c.monitor_gain_db - cfg.monitor_gain_db.clamp(-30.0, 12.0)).abs() <= 0.05 && c.voice_muted == cfg.voice_muted && c.pad_muted == cfg.pad_muted && c.lowmid_enabled == cfg.lowmid_enabled && c.presence_enabled == cfg.presence_enabled && (c.lowmid_freq - cfg.lowmid_freq.clamp(20.0, 20_000.0)).abs() <= 0.05 && (c.lowmid_gain_db - cfg.lowmid_gain_db.clamp(-18.0, 18.0)).abs() <= 0.05 && (c.lowmid_q - cfg.lowmid_q.clamp(0.15, 12.0)).abs() <= 0.05 && (c.presence_freq - cfg.presence_freq.clamp(20.0, 20_000.0)).abs() <= 0.05 && (c.presence_gain_db - cfg.presence_gain_db.clamp(-18.0, 18.0)).abs() <= 0.05 && (c.presence_q - cfg.presence_q.clamp(0.15, 12.0)).abs() <= 0.05 && (c.low_shelf_freq - cfg.low_shelf_freq.clamp(20.0, 20_000.0)).abs() <= 0.05 && (c.low_shelf_s - cfg.low_shelf_s.clamp(0.1, 1.0)).abs() <= 0.05 && (c.high_shelf_freq - cfg.high_shelf_freq.clamp(20.0, 20_000.0)).abs() <= 0.05 && (c.high_shelf_s - cfg.high_shelf_s.clamp(0.1, 1.0)).abs() <= 0.05 && c.distortion_enabled == cfg.distortion_enabled && (c.distortion_mode - cfg.distortion_mode.clamp(0.0, 4.0)).abs() <= 0.01 && (c.distortion_drive - cfg.distortion_drive.clamp(0.0, 1.0)).abs() <= 0.01 && (c.distortion_mix - cfg.distortion_mix.clamp(0.0, 1.0)).abs() <= 0.01 && c.bitcrush_enabled == cfg.bitcrush_enabled && (c.bitcrush_bits - cfg.bitcrush_bits.clamp(2.0, 16.0)).abs() <= 0.01 && (c.bitcrush_downsample - cfg.bitcrush_downsample.clamp(1.0, 24.0)).abs() <= 0.01 && c.ringmod_enabled == cfg.ringmod_enabled && (c.ringmod_freq - cfg.ringmod_freq.clamp(20.0, 1200.0)).abs() <= 0.01 && (c.ringmod_mix - cfg.ringmod_mix.clamp(0.0, 1.0)).abs() <= 0.01 && c.synth_enabled == cfg.synth_enabled && (c.synth_mode - cfg.synth_mode.clamp(0.0, 4.0)).abs() <= 0.01 && (c.synth_root - cfg.synth_root.clamp(0.0, 11.0)).abs() <= 0.01 && (c.synth_timbre - cfg.synth_timbre.clamp(0.0, 3.0)).abs() <= 0.01
+            (c.monitor_gain_db - cfg.monitor_gain_db.clamp(-30.0, 12.0)).abs() <= 0.05 && c.voice_muted == cfg.voice_muted && c.pad_muted == cfg.pad_muted && c.lowmid_enabled == cfg.lowmid_enabled && c.presence_enabled == cfg.presence_enabled && (c.lowmid_freq - cfg.lowmid_freq.clamp(20.0, 20_000.0)).abs() <= 0.05 && (c.lowmid_gain_db - cfg.lowmid_gain_db.clamp(-18.0, 18.0)).abs() <= 0.05 && (c.lowmid_q - cfg.lowmid_q.clamp(0.15, 12.0)).abs() <= 0.05 && (c.presence_freq - cfg.presence_freq.clamp(20.0, 20_000.0)).abs() <= 0.05 && (c.presence_gain_db - cfg.presence_gain_db.clamp(-18.0, 18.0)).abs() <= 0.05 && (c.presence_q - cfg.presence_q.clamp(0.15, 12.0)).abs() <= 0.05 && (c.low_shelf_freq - cfg.low_shelf_freq.clamp(20.0, 20_000.0)).abs() <= 0.05 && (c.low_shelf_s - cfg.low_shelf_s.clamp(0.1, 1.0)).abs() <= 0.05 && (c.high_shelf_freq - cfg.high_shelf_freq.clamp(20.0, 20_000.0)).abs() <= 0.05 && (c.high_shelf_s - cfg.high_shelf_s.clamp(0.1, 1.0)).abs() <= 0.05 && c.distortion_enabled == cfg.distortion_enabled && (c.distortion_mode - cfg.distortion_mode.clamp(0.0, 4.0)).abs() <= 0.01 && (c.distortion_drive - cfg.distortion_drive.clamp(0.0, 1.0)).abs() <= 0.01 && (c.distortion_mix - cfg.distortion_mix.clamp(0.0, 1.0)).abs() <= 0.01 && c.bitcrush_enabled == cfg.bitcrush_enabled && (c.bitcrush_bits - cfg.bitcrush_bits.clamp(2.0, 16.0)).abs() <= 0.01 && (c.bitcrush_downsample - cfg.bitcrush_downsample.clamp(1.0, 24.0)).abs() <= 0.01 && c.ringmod_enabled == cfg.ringmod_enabled && (c.ringmod_freq - cfg.ringmod_freq.clamp(20.0, 1200.0)).abs() <= 0.01 && (c.ringmod_mix - cfg.ringmod_mix.clamp(0.0, 1.0)).abs() <= 0.01 && c.synth_enabled == cfg.synth_enabled && (c.synth_mode - cfg.synth_mode.clamp(0.0, 4.0)).abs() <= 0.01 && (c.synth_root - cfg.synth_root.clamp(0.0, 11.0)).abs() <= 0.01 && (c.synth_timbre - cfg.synth_timbre.clamp(0.0, 3.0)).abs() <= 0.01 && (c.synth_mix - cfg.synth_mix.clamp(0.0, 1.0)).abs() <= 0.01
     }
 
     pub(super) fn active_preset_name(&self) -> Option<String> {
@@ -93,8 +93,8 @@ impl VoiceApp {
     }
 
     pub(super) fn apply_default_voice_preset(&mut self) {
-        let base_name = self.config.default_voice_preset.clone().unwrap_or_else(|| String::from("Ровный"));
-        let found = self.find_preset_by_name(&base_name).or_else(|| self.find_preset_by_name("Ровный"));
+        let base_name = self.config.default_voice_preset.clone().unwrap_or_else(|| String::from("Студия"));
+        let found = self.find_preset_by_name(&base_name).or_else(|| self.find_preset_by_name("Студия"));
         if let Some((name, is_factory, idx, cfg, _category)) = found {
             self.apply_preset(&cfg, &name);
             self.preset_sel = Some((is_factory, idx));
@@ -230,7 +230,7 @@ impl VoiceApp {
         self.config.preset_hotkeys.remove(name);
         self.sync_preset_hotkeys();
         if self.config.default_voice_preset.as_deref() == Some(name) {
-            self.config.default_voice_preset = Some(String::from("Ровный"));
+            self.config.default_voice_preset = Some(String::from("Студия"));
         }
         match self.preset_sel {
             Some((f, i)) if f == is_factory && i == idx => {
