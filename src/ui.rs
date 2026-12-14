@@ -1,5 +1,5 @@
 use crate::audio::{enumerate_devices, pick_vbcable_input, AudioEngine};
-use crate::soundpad::{HotkeyTarget, PadControl, PadStatus, PlayMode, PAD_COUNT};
+use crate::soundpad::{HotkeyTarget, PadControl, PadStatus, PlayMode, SoundpadConfig, PAD_COUNT};
 use crate::state::{
     autostart_in_tray_enabled, cascade_db, config_path, eq_coefficients, factory_presets, linear_to_db, load_config, load_user_presets,
     save_config, save_user_presets, set_autostart_in_tray, spawn_config_saver, Config, Meters, MicProfile, PresetCategory, SharedParams, UserPreset,
@@ -1074,7 +1074,7 @@ fn myinst_download(url: &str, limit: usize) -> Result<Vec<u8>, String> {
 }
 
 fn sounds_dir_path() -> std::path::PathBuf {
-    crate::soundpad::soundpad_path().parent().map(|p| p.join("sounds")).unwrap_or_else(|| std::path::PathBuf::from("sounds"))
+    crate::state::sounds_dir_path()
 }
 
 
@@ -1165,8 +1165,8 @@ fn line_icon(painter: &egui::Painter, center: egui::Pos2, kind: u8, col: egui::C
             for r in [4.5f32, 8.0] {
                 let mut prev: Option<egui::Pos2> = None;
                 for i in 0..=10 {
-                    let a = -0.9 + (i as f32) / 10.0 * 1.8;
-                    let p = egui::pos2(cx + 2.0 + a.sin() * r, cy - a.cos() * r * 0.8);
+                    let a = -0.65 + (i as f32) / 10.0 * 1.3;
+                    let p = egui::pos2(cx + 2.0 + a.cos() * r, cy + a.sin() * r * 0.8);
                     if let Some(q) = prev {
                         painter.line_segment([q, p], stroke);
                     }
@@ -1227,7 +1227,16 @@ impl VoiceApp {
         let shared = Arc::new(SharedParams::new(&config));
         let meters = Arc::new(Meters::new());
         let mut engine = AudioEngine::new(shared.clone(), meters.clone());
-        let soundpad = PadControl::new(cc.egui_ctx.clone());
+        let soundpad = PadControl::with_config(
+            Some(cc.egui_ctx.clone()),
+            SoundpadConfig {
+                pads: config.soundpad_pads.clone(),
+                master_gain_db: config.soundpad_master_gain_db,
+                pad_monitor: config.soundpad_pad_monitor,
+                stop_hotkey: config.soundpad_stop_hotkey.clone(),
+            },
+            true,
+        );
         let _ = soundpad.register_preset_hotkeys(&config.preset_hotkeys);
         engine.set_pad_control(soundpad.clone());
         let mut status_message = match engine.start(config.input_device.as_deref(), config.output_device.as_deref(), config.monitor_device.as_deref()) {
@@ -1527,6 +1536,7 @@ impl VoiceApp {
         self.config.start_in_tray = saved_start_in_tray;
         self.config.default_voice_preset = saved_default_voice;
         self.config.preset_hotkeys = saved_preset_hotkeys;
+        self.sync_soundpad_to_config();
         if mic_profile.calibrated && mic_profile.lock_to_presets {
             self.config.input_gain_db = mic_profile.input_gain_db.clamp(-24.0, 36.0);
             self.config.gate_threshold_db = mic_profile.gate_open_db.clamp(-70.0, -10.0);
@@ -1558,6 +1568,10 @@ impl VoiceApp {
         cfg.rack_open = false;
         cfg.start_in_tray = false;
         cfg.preset_hotkeys.clear();
+        cfg.soundpad_pads = (0..PAD_COUNT).map(crate::soundpad::default_pad).collect();
+        cfg.soundpad_master_gain_db = 0.0;
+        cfg.soundpad_pad_monitor = false;
+        cfg.soundpad_stop_hotkey = None;
         cfg.default_voice_preset = None;
         let mut message = format!("\u{041F}\u{0440}\u{0435}\u{0441}\u{0435}\u{0442} \u{0441}\u{043E}\u{0445}\u{0440}\u{0430}\u{043D}\u{0451}\u{043D}: {name}");
         if let Some(existing) = self.user_presets.iter_mut().find(|p| p.name == name) {
@@ -1689,7 +1703,16 @@ impl VoiceApp {
         }
     }
 
+    fn sync_soundpad_to_config(&mut self) {
+        let snap = self.soundpad.config_snapshot();
+        self.config.soundpad_pads = snap.pads;
+        self.config.soundpad_master_gain_db = snap.master_gain_db;
+        self.config.soundpad_pad_monitor = snap.pad_monitor;
+        self.config.soundpad_stop_hotkey = snap.stop_hotkey;
+    }
+
     fn persist_now(&mut self) {
+        self.sync_soundpad_to_config();
         let _ = save_config(&self.config);
         let _ = self.save_tx.send(self.config.clone());
         self.saved_config = self.config.clone();
@@ -2035,6 +2058,7 @@ impl VoiceApp {
         }
         if close_clicked {
             self.capture_window_pos(&ctx);
+            self.sync_soundpad_to_config();
             let _ = save_config(&self.config);
             self.soundpad.flush_save();
             self.exit_requested = true;
@@ -3333,17 +3357,11 @@ impl VoiceApp {
                 }
                 MyinstMsg::Saved(path) => {
                     let mut target: Option<usize> = None;
-                    let sel = self.sp_selected;
-                    let sel_snap = self.soundpad.pad_snapshot(sel);
-                    if matches!(sel_snap.status, PadStatus::Empty) && sel_snap.path.is_none() {
-                        target = Some(sel);
-                    } else {
-                        for i in 0..PAD_COUNT {
-                            let s = self.soundpad.pad_snapshot(i);
-                            if matches!(s.status, PadStatus::Empty) && s.path.is_none() {
-                                target = Some(i);
-                                break;
-                            }
+                    for i in 0..PAD_COUNT {
+                        let s = self.soundpad.pad_snapshot(i);
+                        if matches!(s.status, PadStatus::Empty) && s.path.is_none() {
+                            target = Some(i);
+                            break;
                         }
                     }
                     match target {
@@ -3454,16 +3472,11 @@ impl VoiceApp {
         });
         let selected = self.sp_selected;
         let mut free_pads: Vec<usize> = Vec::new();
-        for step in 1..PAD_COUNT {
-            let idx = (selected + step) % PAD_COUNT;
+        for idx in 0..PAD_COUNT {
             let snap = self.soundpad.pad_snapshot(idx);
             if matches!(snap.status, PadStatus::Empty) && snap.path.is_none() {
                 free_pads.push(idx);
             }
-        }
-        let sel_snap = self.soundpad.pad_snapshot(selected);
-        if matches!(sel_snap.status, PadStatus::Empty) && sel_snap.path.is_none() {
-            free_pads.push(selected);
         }
         let mut assigned_first: Option<usize> = None;
         let mut skipped = 0usize;
@@ -3520,6 +3533,9 @@ impl eframe::App for VoiceApp {
             }
             ctx.request_repaint_after(Duration::from_millis(50));
         }
+        if self.soundpad.take_config_dirty() {
+            self.persist_now();
+        }
         self.track_window_pos(ctx);
         self.soundpad.poll();
         for preset_name in self.soundpad.drain_preset_hotkey_events() {
@@ -3540,6 +3556,7 @@ impl eframe::App for VoiceApp {
         let ctx = ui.ctx().clone();
         if ctx.input(|i| i.viewport().close_requested()) && self.exit_requested {
             self.capture_window_pos(&ctx);
+            self.sync_soundpad_to_config();
             let _ = save_config(&self.config);
             self.soundpad.flush_save();
         }

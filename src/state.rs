@@ -8,6 +8,10 @@ fn default_agc_target_db() -> f32 { -14.0 }
 
 fn default_voice_preset_name() -> Option<String> { Some(String::from("Ровный")) }
 
+fn default_soundpad_pads() -> Vec<crate::soundpad::PadConfig> {
+    (0..crate::soundpad::PAD_COUNT).map(crate::soundpad::default_pad).collect()
+}
+
 fn default_low_shelf_freq() -> f32 { 80.0 }
 
 fn default_low_shelf_s() -> f32 { 1.0 }
@@ -337,6 +341,14 @@ pub struct Config {
     pub preset_hotkeys: std::collections::BTreeMap<String, String>,
     #[serde(default)]
     pub denoiser: DenoiserKind,
+    #[serde(default = "default_soundpad_pads")]
+    pub soundpad_pads: Vec<crate::soundpad::PadConfig>,
+    #[serde(default)]
+    pub soundpad_master_gain_db: f32,
+    #[serde(default)]
+    pub soundpad_pad_monitor: bool,
+    #[serde(default)]
+    pub soundpad_stop_hotkey: Option<String>,
 }
 
 impl Default for Config {
@@ -410,6 +422,10 @@ impl Default for Config {
             default_voice_preset: default_voice_preset_name(),
             preset_hotkeys: std::collections::BTreeMap::new(),
             denoiser: DenoiserKind::DeepFilter3,
+            soundpad_pads: default_soundpad_pads(),
+            soundpad_master_gain_db: 0.0,
+            soundpad_pad_monitor: false,
+            soundpad_stop_hotkey: None,
         }
     }
 }
@@ -468,6 +484,17 @@ impl Config {
             }
         }
         self.preset_hotkeys.retain(|name, text| !name.trim().is_empty() && !text.trim().is_empty());
+        let sp = crate::soundpad::SoundpadConfig {
+            pads: std::mem::take(&mut self.soundpad_pads),
+            master_gain_db: self.soundpad_master_gain_db,
+            pad_monitor: self.soundpad_pad_monitor,
+            stop_hotkey: self.soundpad_stop_hotkey.take(),
+        }
+        .sanitized();
+        self.soundpad_pads = sp.pads;
+        self.soundpad_master_gain_db = sp.master_gain_db;
+        self.soundpad_pad_monitor = sp.pad_monitor;
+        self.soundpad_stop_hotkey = sp.stop_hotkey;
         if self.default_voice_preset.as_deref().map(|n| n.trim().is_empty()).unwrap_or(false) {
             self.default_voice_preset = None;
         }

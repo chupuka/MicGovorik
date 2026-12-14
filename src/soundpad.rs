@@ -11,7 +11,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 pub const PAD_COUNT: usize = 16;
 pub const MAX_VOICES: usize = 8;
@@ -76,6 +76,23 @@ pub fn default_pad(index: usize) -> PadConfig {
 
 fn clamp_gain_db(v: f32) -> f32 {
     if v.is_finite() { v.clamp(-30.0, 18.0) } else { 0.0 }
+}
+
+fn cleanup_orphaned_sound_files(pads: &[PadConfig]) {
+    let dir = crate::state::sounds_dir_path();
+    let Ok(rd) = std::fs::read_dir(&dir) else {
+        return;
+    };
+    for entry in rd.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let referenced = pads.iter().any(|pad| pad.path.as_deref() == Some(path.as_path()));
+        if !referenced {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
 }
 
 fn check_pad(pad: usize) -> Result<(), String> {
@@ -214,35 +231,6 @@ impl SoundpadConfig {
         }
         self
     }
-}
-
-pub fn soundpad_path() -> PathBuf {
-    crate::state::config_path().with_file_name("soundpad.json")
-}
-
-pub fn load_soundpad_config(path: &Path) -> (SoundpadConfig, Option<String>) {
-    match std::fs::read_to_string(path) {
-        Ok(text) => match serde_json::from_str::<SoundpadConfig>(&text) {
-            Ok(cfg) => (cfg.sanitized(), None),
-            Err(e) => (SoundpadConfig::default(), Some(format!("soundpad.json повреждён: {e}"))),
-        },
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (SoundpadConfig::default(), None),
-        Err(e) => (SoundpadConfig::default(), Some(format!("soundpad.json не читается: {e}"))),
-    }
-}
-
-pub fn save_soundpad_config(path: &Path, config: &SoundpadConfig) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| format!("Не удалось создать папку настроек: {e}"))?;
-    }
-    let text = serde_json::to_string_pretty(config).map_err(|e| format!("Не удалось записать настройки: {e}"))?;
-    let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, text).map_err(|e| format!("Не удалось сохранить soundpad.json: {e}"))?;
-    if let Err(e) = std::fs::rename(&tmp, path) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(format!("Не удалось заменить soundpad.json: {e}"));
-    }
-    Ok(())
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -835,7 +823,6 @@ impl PadRtState {
 }
 
 pub struct PadControl {
-    path: PathBuf,
     inner: Mutex<ControlInner>,
     cmd_prod: Mutex<Option<HeapProd<RtCommand>>>,
     retire_cons: Mutex<Option<HeapCons<Arc<Vec<f32>>>>>,
@@ -853,6 +840,7 @@ pub struct PadControl {
     hotkey_tx: mpsc::SyncSender<u8>,
     preset_hotkey_names: Mutex<HashMap<u8, String>>,
     preset_events: Mutex<Vec<String>>,
+    config_dirty: Arc<AtomicBool>,
 }
 
 static HOTKEY_HANDLER_INSTALLED: AtomicBool = AtomicBool::new(false);
@@ -876,20 +864,18 @@ fn run_decode_worker(job_rx: mpsc::Receiver<DecodeJob>, res_tx: mpsc::SyncSender
 }
 
 impl PadControl {
-    pub fn new(ctx: egui::Context) -> Arc<Self> {
-        Self::with_path(Some(ctx), soundpad_path(), true)
-    }
-
-    pub fn with_path(ctx: Option<egui::Context>, path: PathBuf, enable_hotkeys: bool) -> Arc<Self> {
-        let existed = path.exists();
-        let (mut config, load_error) = load_soundpad_config(&path);
+    pub fn with_config(ctx: Option<egui::Context>, mut config: SoundpadConfig, enable_hotkeys: bool) -> Arc<Self> {
+        config = config.sanitized();
         let _ = crate::state::ensure_sounds_dir();
+        let mut pads_changed = false;
         for (i, pad) in config.pads.iter_mut().enumerate() {
             let broken = pad.path.as_ref().map(|p| !is_builtin_sentinel(p) && !p.exists()).unwrap_or(false);
             if broken {
                 *pad = default_pad(i);
+                pads_changed = true;
             }
         }
+        cleanup_orphaned_sound_files(&config.pads);
         let (hotkey_tx, hotkey_rx) = mpsc::sync_channel::<u8>(HOTKEY_EVENT_CAP);
         let hotkey_ids: Arc<Mutex<HashMap<u32, u8>>> = Arc::new(Mutex::new(HashMap::new()));
         let hotkey_pressed: Arc<Mutex<HashMap<u32, bool>>> = Arc::new(Mutex::new(HashMap::new()));
@@ -911,7 +897,6 @@ impl PadControl {
             tel_voices: AtomicU32::new(0),
         });
         let control = Arc::new(Self {
-            path,
             inner: Mutex::new(ControlInner {
                 config,
                 clips: std::array::from_fn(|_| None),
@@ -920,7 +905,7 @@ impl PadControl {
                 status,
                 pending_rt: VecDeque::new(),
                 last_error: String::new(),
-                load_error: load_error.unwrap_or_default(),
+                load_error: String::new(),
                 registered: HashMap::new(),
                 save_dirty: false,
                 last_save: Instant::now(),
@@ -941,6 +926,7 @@ impl PadControl {
             hotkey_tx,
             preset_hotkey_names: Mutex::new(HashMap::new()),
             preset_events: Mutex::new(Vec::new()),
+            config_dirty: Arc::new(AtomicBool::new(pads_changed)),
         });
         {
             let cfg = control.inner.lock().unwrap().config.clone();
@@ -961,22 +947,15 @@ impl PadControl {
                 control.set_pad_error(pad, msg);
             }
         }
-        if !existed {
-            for pad in 0..8 {
+        for pad in 0..8 {
+            let is_builtin = {
+                let inner = control.inner.lock().unwrap();
+                inner.config.pads[pad].path.as_ref().map(|p| is_builtin_sentinel(p)).unwrap_or(false)
+            };
+            if is_builtin {
                 control.apply_builtin(pad, false);
             }
-        } else {
-            for pad in 0..8 {
-                let is_builtin = {
-                    let inner = control.inner.lock().unwrap();
-                    inner.config.pads[pad].path.as_ref().map(|p| is_builtin_sentinel(p)).unwrap_or(false)
-                };
-                if is_builtin {
-                    control.apply_builtin(pad, false);
-                }
-            }
         }
-        control.autoload_sounds_folder();
         control
     }
 
@@ -1131,29 +1110,23 @@ impl PadControl {
     }
 
     fn request_save(&self, force: bool) {
-        let mut do_save = false;
         {
             let mut inner = self.inner.lock().unwrap();
             inner.save_dirty = true;
-            if force && inner.last_save.elapsed() >= Duration::ZERO {
-                do_save = true;
+            if force {
+                inner.last_save = Instant::now();
             }
         }
-        if do_save {
-            self.flush_save();
+        if force {
+            self.config_dirty.store(true, Ordering::Relaxed);
         }
     }
 
     pub fn flush_save(&self) {
-        let (path, config) = {
-            let mut inner = self.inner.lock().unwrap();
-            inner.save_dirty = false;
-            inner.last_save = Instant::now();
-            (self.path.clone(), inner.config.clone())
-        };
-        if let Err(e) = save_soundpad_config(&path, &config) {
-            self.set_last_error(e);
-        }
+        self.config_dirty.store(true, Ordering::Relaxed);
+        let mut inner = self.inner.lock().unwrap();
+        inner.save_dirty = false;
+        inner.last_save = Instant::now();
     }
 
     fn maybe_debounced_save(&self) {
@@ -1166,6 +1139,13 @@ impl PadControl {
         }
     }
 
+    pub fn config_snapshot(&self) -> SoundpadConfig {
+        self.inner.lock().unwrap().config.clone()
+    }
+
+    pub fn take_config_dirty(&self) -> bool {
+        self.config_dirty.swap(false, Ordering::Relaxed)
+    }
 
     pub fn master_gain_db(&self) -> f32 {
         self.inner.lock().unwrap().config.master_gain_db
@@ -1183,7 +1163,7 @@ impl PadControl {
         let db = clamp_gain_db(db);
         self.rt.master_gain_bits.store(db_to_linear(db).to_bits(), Ordering::Relaxed);
         self.inner.lock().unwrap().config.master_gain_db = db;
-        self.request_save(false);
+        self.request_save(true);
     }
 
     pub fn set_pad_monitor(&self, enabled: bool) {
@@ -1266,7 +1246,7 @@ impl PadControl {
         let db = clamp_gain_db(db);
         self.rt.pad_gain_bits[pad].store(db_to_linear(db).to_bits(), Ordering::Relaxed);
         self.inner.lock().unwrap().config.pads[pad].gain_db = db;
-        self.request_save(false);
+        self.request_save(true);
         Ok(())
     }
 
@@ -1512,53 +1492,16 @@ impl PadControl {
         }
     }
 
-    fn autoload_sounds_folder(&self) {
-        let mut dirs: Vec<PathBuf> = Vec::new();
-        if let Ok(exe) = std::env::current_exe() {
-            if let Some(parent) = exe.parent() {
-                dirs.push(parent.join("sounds"));
-            }
-        }
-        if let Some(parent) = soundpad_path().parent() {
-            dirs.push(parent.join("sounds"));
-        }
-        let mut files: Vec<PathBuf> = Vec::new();
-        for dir in &dirs {
-            if let Ok(rd) = std::fs::read_dir(dir) {
-                for entry in rd.flatten() {
-                    let p = entry.path();
-                    if p.is_file() {
-                        if let Some(ext) = p.extension().and_then(|s| s.to_str()) {
-                            let ext = ext.to_ascii_lowercase();
-                            if ext == "mp3" || ext == "wav" || ext == "ogg" || ext == "flac" {
-                                files.push(p);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        files.sort();
-        files.dedup();
-        for path in files {
-            let target = (8..PAD_COUNT).find(|&pad| {
-                let inner = self.inner.lock().unwrap();
-                inner.config.pads[pad].path.is_none() && matches!(inner.status[pad], PadStatus::Empty) && inner.clips[pad].is_none()
-            });
-            if let Some(pad) = target {
-                let _ = self.import_file(pad, path);
-            }
-        }
-    }
-
     pub fn clear_pad(&self, pad: usize) -> Result<(), String> {
         check_pad(pad)?;
         self.import_gen[pad].fetch_add(1, Ordering::Relaxed);
         let old_path: Option<PathBuf>;
         let generation = self.rt.pad_gen[pad].fetch_add(1, Ordering::Relaxed) + 1;
+        self.unregister_code(pad as u8);
         {
             let mut inner = self.inner.lock().unwrap();
-            old_path = inner.config.pads[pad].path.take();
+            old_path = inner.config.pads[pad].path.clone();
+            inner.config.pads[pad] = default_pad(pad);
             inner.clips[pad] = None;
             inner.clip_seconds[pad] = None;
             inner.clip_source[pad] = None;
@@ -2230,7 +2173,7 @@ mod tests {
 
     fn test_control(name: &str) -> (Arc<PadControl>, PadRenderer, PathBuf) {
         let path = temp_dir().join(format!("{name}.json"));
-        let control = PadControl::with_path(None, path.clone(), false);
+        let control = PadControl::with_config(None, SoundpadConfig::default(), false);
         let (cmd_cons, retire_prod) = control.attach();
         let renderer = PadRenderer::new(control.rt_state(), cmd_cons, retire_prod);
         (control, renderer, path)
@@ -2289,7 +2232,6 @@ mod tests {
 
     #[test]
     fn config_roundtrip_and_sanitize() {
-        let path = temp_dir().join("roundtrip.json");
         let mut cfg = SoundpadConfig::default();
         cfg.pads.truncate(2);
         cfg.pads[0].name = String::from("Boot");
@@ -2303,14 +2245,12 @@ mod tests {
         assert_eq!(clean.pads[0].gain_db, 18.0);
         assert!(clean.pads[0].hotkey.is_some());
         assert!(clean.pads[1].hotkey.is_none());
-        save_soundpad_config(&path, &clean).unwrap();
-        let (loaded, err) = load_soundpad_config(&path);
-        assert!(err.is_none());
+        let text = serde_json::to_string(&clean).unwrap();
+        let loaded: SoundpadConfig = serde_json::from_str(&text).unwrap();
         assert_eq!(loaded.pads[0].name, "Boot");
         assert_eq!(loaded.master_gain_db, -6.0);
         assert!(loaded.pad_monitor);
         assert_eq!(loaded.pads[0].hotkey, clean.pads[0].hotkey);
-        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
@@ -2472,17 +2412,16 @@ mod tests {
         for _ in 0..4 {
             job_tx.send(DecodeJob { pad: 0, generation: 0, path: missing.clone() }).unwrap();
         }
-        std::thread::sleep(Duration::from_millis(300));
+        std::thread::sleep(std::time::Duration::from_millis(300));
         shutdown.store(true, Ordering::Relaxed);
         drop(job_tx);
         drop(res_rx);
-        done_rx.recv_timeout(Duration::from_secs(5)).expect("decode worker deadlocked");
+        done_rx.recv_timeout(std::time::Duration::from_secs(5)).expect("decode worker deadlocked");
     }
 
     #[test]
     fn drop_with_full_decode_results_does_not_deadlock() {
-        let path = temp_dir().join("shutdown.json");
-        let control = PadControl::with_path(None, path, false);
+        let control = PadControl::with_config(None, SoundpadConfig::default(), false);
         control.ensure_worker();
         let missing = temp_dir().join("missing-clip.wav");
         let mut accepted = 0usize;
