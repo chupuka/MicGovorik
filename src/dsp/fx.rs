@@ -352,4 +352,91 @@ impl BrickwallLimiter {
     }
 }
 
+pub(super) struct Distortion {
+    cur_drive: f32,
+    cur_mix: f32,
+}
 
+impl Distortion {
+    pub(super) fn new() -> Self {
+        Self { cur_drive: 0.5, cur_mix: 0.8 }
+    }
+
+    pub(super) fn process(&mut self, x: f32, enabled: bool, mode: f32, drive: f32, mix: f32) -> f32 {
+        if !enabled {
+            return x;
+        }
+        let m = mode.round() as i32;
+        if m <= 0 {
+            return x;
+        }
+        self.cur_drive += (drive.clamp(0.0, 1.0) - self.cur_drive) * 0.002;
+        self.cur_mix += (mix.clamp(0.0, 1.0) - self.cur_mix) * 0.002;
+        let g = 1.0 + self.cur_drive * 24.0;
+        let wet = match m {
+            1 => (g * x).tanh() * 0.85,
+            2 => (g * x * 0.6).clamp(-1.0, 1.0),
+            3 => {
+                let t = (g * x * 0.5).rem_euclid(4.0) - 2.0;
+                let a = t.abs();
+                let folded = if a <= 1.0 { t } else if t >= 0.0 { 2.0 - a } else { a - 2.0 };
+                folded * 0.8
+            }
+            _ => (g * x).abs().min(1.0) * 0.8,
+        };
+        x * (1.0 - self.cur_mix) + wet * self.cur_mix
+    }
+}
+
+pub(super) struct Bitcrusher {
+    held: f32,
+    counter: u32,
+}
+
+impl Bitcrusher {
+    pub(super) fn new() -> Self {
+        Self { held: 0.0, counter: 0 }
+    }
+
+    pub(super) fn process(&mut self, x: f32, enabled: bool, bits: f32, downsample: f32) -> f32 {
+        if !enabled {
+            return x;
+        }
+        let ds = (downsample.round() as u32).clamp(1, 24);
+        if self.counter == 0 {
+            let bits_i = (bits.round() as u32).clamp(2, 16);
+            let levels = (1u32 << bits_i) as f32;
+            let step = 2.0 / levels;
+            self.held = ((x / step).round() * step).clamp(-1.0, 1.0);
+        }
+        self.counter += 1;
+        if self.counter >= ds {
+            self.counter = 0;
+        }
+        self.held
+    }
+}
+
+pub(super) struct RingMod {
+    phase: f64,
+    cur_freq: f64,
+    cur_mix: f32,
+}
+
+impl RingMod {
+    pub(super) fn new() -> Self {
+        Self { phase: 0.0, cur_freq: 220.0, cur_mix: 0.5 }
+    }
+
+    pub(super) fn process(&mut self, x: f32, enabled: bool, freq: f32, mix: f32) -> f32 {
+        if !enabled {
+            return x;
+        }
+        self.cur_freq += (freq.clamp(20.0, 1200.0) as f64 - self.cur_freq) * 0.002;
+        self.cur_mix += (mix.clamp(0.0, 1.0) - self.cur_mix) * 0.002;
+        self.phase = (self.phase + self.cur_freq / SAMPLE_RATE as f64).rem_euclid(1.0);
+        let carrier = (2.0 * std::f64::consts::TAU * self.phase).sin() as f32;
+        let wet = x * carrier * 1.6;
+        x * (1.0 - self.cur_mix) + wet * self.cur_mix
+    }
+}

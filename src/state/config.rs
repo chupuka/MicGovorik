@@ -18,6 +18,12 @@ fn default_high_shelf_freq() -> f32 { 10000.0 }
 
 fn default_high_shelf_s() -> f32 { 1.0 }
 
+fn default_bitcrush_bits() -> f32 { 16.0 }
+
+fn default_bitcrush_downsample() -> f32 { 1.0 }
+
+fn default_ringmod_freq() -> f32 { 220.0 }
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Config {
     pub input_device: Option<String>,
@@ -106,6 +112,32 @@ pub struct Config {
     pub reverb_damping: f32,
     #[serde(default)]
     pub reverb_mix: f32,
+    #[serde(default)]
+    pub distortion_enabled: bool,
+    #[serde(default)]
+    pub distortion_mode: f32,
+    #[serde(default)]
+    pub distortion_drive: f32,
+    #[serde(default)]
+    pub distortion_mix: f32,
+    #[serde(default)]
+    pub bitcrush_enabled: bool,
+    #[serde(default = "default_bitcrush_bits")]
+    pub bitcrush_bits: f32,
+    #[serde(default = "default_bitcrush_downsample")]
+    pub bitcrush_downsample: f32,
+    #[serde(default)]
+    pub ringmod_enabled: bool,
+    #[serde(default = "default_ringmod_freq")]
+    pub ringmod_freq: f32,
+    #[serde(default)]
+    pub ringmod_mix: f32,
+    #[serde(default)]
+    pub synth_enabled: bool,
+    #[serde(default)]
+    pub synth_mode: f32,
+    #[serde(default)]
+    pub synth_root: f32,
     #[serde(default)]
     pub viz_mode: u32,
     #[serde(default)]
@@ -200,6 +232,19 @@ impl Default for Config {
             reverb_room_size: 0.5,
             reverb_damping: 0.5,
             reverb_mix: 0.25,
+            distortion_enabled: false,
+            distortion_mode: 0.0,
+            distortion_drive: 0.5,
+            distortion_mix: 0.8,
+            bitcrush_enabled: false,
+            bitcrush_bits: 16.0,
+            bitcrush_downsample: 1.0,
+            ringmod_enabled: false,
+            ringmod_freq: 220.0,
+            ringmod_mix: 0.5,
+            synth_enabled: false,
+            synth_mode: 0.0,
+            synth_root: 0.0,
             viz_mode: 0,
             output_gain_db: 0.0,
             monitor_gain_db: 0.0,
@@ -260,6 +305,15 @@ impl Config {
         self.reverb_room_size = clamp_f(self.reverb_room_size, 0.0, 1.0, 0.5);
         self.reverb_damping = clamp_f(self.reverb_damping, 0.0, 1.0, 0.5);
         self.reverb_mix = clamp_f(self.reverb_mix, 0.0, 1.0, 0.25);
+        self.distortion_mode = clamp_f(self.distortion_mode, 0.0, 4.0, 0.0);
+        self.distortion_drive = clamp_f(self.distortion_drive, 0.0, 1.0, 0.5);
+        self.distortion_mix = clamp_f(self.distortion_mix, 0.0, 1.0, 0.8);
+        self.bitcrush_bits = clamp_f(self.bitcrush_bits, 2.0, 16.0, 16.0).round();
+        self.bitcrush_downsample = clamp_f(self.bitcrush_downsample, 1.0, 24.0, 1.0).round();
+        self.ringmod_freq = clamp_f(self.ringmod_freq, 20.0, 1200.0, 220.0);
+        self.ringmod_mix = clamp_f(self.ringmod_mix, 0.0, 1.0, 0.5);
+        self.synth_mode = clamp_f(self.synth_mode, 0.0, 4.0, 0.0);
+        self.synth_root = clamp_f(self.synth_root, 0.0, 11.0, 0.0).round();
         self.viz_mode = self.viz_mode.min(2);
         self.output_gain_db = clamp_f(self.output_gain_db, -30.0, 12.0, 0.0);
         self.monitor_gain_db = clamp_f(self.monitor_gain_db, -30.0, 12.0, 0.0);

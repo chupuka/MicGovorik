@@ -127,6 +127,46 @@ pub fn factory_presets() -> Vec<(&'static str, Config, PresetCategory)> {
     peregruz.comp_threshold_db = -12.0; peregruz.comp_ratio = 10.0;
     peregruz.comp_attack_ms = 2.0; peregruz.comp_release_ms = 100.0; peregruz.comp_makeup_db = 10.0;
     peregruz.agc_enabled = false;
+    let mut autotune_lead = Config::default();
+    autotune_lead.synth_enabled = true;
+    autotune_lead.synth_mode = 1.0;
+    autotune_lead.distortion_enabled = true;
+    autotune_lead.distortion_mode = 1.0;
+    autotune_lead.distortion_drive = 0.3;
+    autotune_lead.distortion_mix = 0.25;
+    autotune_lead.comp_ratio = 3.0;
+    autotune_lead.comp_makeup_db = 2.0;
+    let mut eightbit_synth = Config::default();
+    eightbit_synth.synth_enabled = true;
+    eightbit_synth.synth_mode = 3.0;
+    eightbit_synth.bitcrush_enabled = true;
+    eightbit_synth.bitcrush_bits = 8.0;
+    eightbit_synth.bitcrush_downsample = 4.0;
+    eightbit_synth.distortion_enabled = true;
+    eightbit_synth.distortion_mode = 2.0;
+    eightbit_synth.distortion_drive = 0.5;
+    eightbit_synth.distortion_mix = 0.3;
+    eightbit_synth.reverb_enabled = true;
+    eightbit_synth.reverb_room_size = 0.3;
+    eightbit_synth.reverb_damping = 0.5;
+    eightbit_synth.reverb_mix = 0.15;
+    let mut hell_foldback = Config::default();
+    hell_foldback.distortion_enabled = true;
+    hell_foldback.distortion_mode = 3.0;
+    hell_foldback.distortion_drive = 0.9;
+    hell_foldback.distortion_mix = 1.0;
+    hell_foldback.bitcrush_enabled = true;
+    hell_foldback.bitcrush_bits = 6.0;
+    hell_foldback.bitcrush_downsample = 2.0;
+    hell_foldback.saturation_enabled = true;
+    hell_foldback.saturation_drive = 0.7;
+    hell_foldback.saturation_mix = 0.7;
+    hell_foldback.ringmod_enabled = true;
+    hell_foldback.ringmod_freq = 110.0;
+    hell_foldback.ringmod_mix = 0.35;
+    hell_foldback.comp_ratio = 6.0;
+    hell_foldback.comp_makeup_db = 4.0;
+    hell_foldback.agc_enabled = false;
     let mut presets = vec![
         ("Ровный", rovny, PresetCategory::Voice),
         ("Диктор", dictor, PresetCategory::Voice),
@@ -139,6 +179,9 @@ pub fn factory_presets() -> Vec<(&'static str, Config, PresetCategory)> {
         ("Гелий", geliy, PresetCategory::Fun),
         ("Стадион", stadion, PresetCategory::Fun),
         ("Перегруз", peregruz, PresetCategory::Fun),
+        ("Auto-Tune Lead", autotune_lead, PresetCategory::Fun),
+        ("8-Bit Synth", eightbit_synth, PresetCategory::Fun),
+        ("Hell Foldback", hell_foldback, PresetCategory::Fun),
     ];
     for (_, cfg, _) in &mut presets {
         if !cfg.pitch_enabled {
@@ -154,6 +197,18 @@ pub fn factory_presets() -> Vec<(&'static str, Config, PresetCategory)> {
         if !cfg.reverb_enabled {
             cfg.reverb_room_size = 0.0; cfg.reverb_damping = 0.0;
             cfg.reverb_mix = 0.0;
+        }
+        if !cfg.distortion_enabled {
+            cfg.distortion_mode = 0.0; cfg.distortion_drive = 0.0; cfg.distortion_mix = 0.0;
+        }
+        if !cfg.bitcrush_enabled {
+            cfg.bitcrush_bits = 16.0; cfg.bitcrush_downsample = 1.0;
+        }
+        if !cfg.ringmod_enabled {
+            cfg.ringmod_mix = 0.0;
+        }
+        if !cfg.synth_enabled {
+            cfg.synth_mode = 0.0;
         }
     }
     presets

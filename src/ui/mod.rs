@@ -13,7 +13,8 @@ static SHOW_WINDOW_FLAG: std::sync::atomic::AtomicBool = std::sync::atomic::Atom
 
 enum MyinstMsg {
     Results(Vec<(String, String)>),
-    PreviewReady(std::sync::Arc<Vec<f32>>),
+    PreviewReady(String, std::sync::Arc<Vec<f32>>),
+    ResultsMore(Vec<(String, String)>),
     Saved(std::path::PathBuf),
     Failed(String),
 }
@@ -78,6 +79,11 @@ pub struct VoiceApp {
     myinst_preview_until: Option<Instant>,
     myinst_status: String,
     myinst_rx: Option<std::sync::mpsc::Receiver<MyinstMsg>>,
+    myinst_page: usize,
+    myinst_loading_more: bool,
+    myinst_end: bool,
+    myinst_active_query: String,
+    myinst_durations: std::collections::HashMap<String, f32>,
     saved_config: Config,
     prev_config: Config,
     last_change: Instant,
@@ -303,6 +309,11 @@ impl VoiceApp {
             myinst_preview_until: None,
             myinst_status: String::new(),
             myinst_rx: None,
+            myinst_page: 1,
+            myinst_loading_more: false,
+            myinst_end: false,
+            myinst_active_query: String::new(),
+            myinst_durations: std::collections::HashMap::new(),
             saved_config,
             prev_config,
             last_change: Instant::now(),

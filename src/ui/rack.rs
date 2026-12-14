@@ -481,6 +481,137 @@ impl VoiceApp {
                     body.add_space(6.0);
                 }
             }
-        });
+            ui.add_space(10.0);
+            {
+                let (r, _r1) = ui.allocate_exact_size(egui::vec2(w, 478.0), egui::Sense::hover());
+                let fl_on = self.config.distortion_enabled || self.config.bitcrush_enabled || self.config.ringmod_enabled || self.config.synth_enabled;
+                let (mut body, _ch) = begin_card(ui, r, "FL · Искажения и синтез", C_PITCH, fl_on, None, None);
+                let bw = (r.width() - 24.0).max(120.0);
+                let mut dist_on = self.config.distortion_enabled;
+                body.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(8.0, 0.0);
+                    module_switch(ui, &mut dist_on);
+                    let (lrect, _lr) = ui.allocate_exact_size(egui::vec2(150.0, 21.0), egui::Sense::hover());
+                    ui.painter().with_clip_rect(lrect).text(lrect.left_center(), egui::Align2::LEFT_CENTER, "Distortion", egui::FontId::proportional(12.5), C_WHITE);
+                });
+                if dist_on != self.config.distortion_enabled {
+                    self.config.distortion_enabled = dist_on;
+                    self.touch();
+                }
+                body.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(6.0, 0.0);
+                    let mw = (bw - 24.0) / 5.0;
+                    for (label, mode_v) in [("Off", 0.0f32), ("Soft", 1.0), ("Hard", 2.0), ("Fold", 3.0), ("Rect", 4.0)] {
+                        let active = (self.config.distortion_mode.round() as i32) == (mode_v as i32);
+                        if glass_btn(ui, label, egui::vec2(mw, 24.0), if active { 1 } else { 0 }, true).clicked() {
+                            self.config.distortion_mode = mode_v;
+                            self.touch();
+                        }
+                    }
+                });
+                let mut pct = self.config.distortion_drive * 100.0;
+                if neon_slider(&mut body, "rk_dist_drive", &mut pct, 0.0..=100.0, 50.0, "Drive", "%", bw, 38.0) {
+                    self.config.distortion_drive = (pct / 100.0).clamp(0.0, 1.0);
+                    self.dirty = true;
+                }
+                let mut pct2 = self.config.distortion_mix * 100.0;
+                if neon_slider(&mut body, "rk_dist_mix", &mut pct2, 0.0..=100.0, 80.0, "Mix", "%", bw, 38.0) {
+                    self.config.distortion_mix = (pct2 / 100.0).clamp(0.0, 1.0);
+                    self.dirty = true;
+                }
+                body.add_space(8.0);
+                let mut crush_on = self.config.bitcrush_enabled;
+                body.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(8.0, 0.0);
+                    module_switch(ui, &mut crush_on);
+                    let (lrect, _lr) = ui.allocate_exact_size(egui::vec2(150.0, 21.0), egui::Sense::hover());
+                    ui.painter().with_clip_rect(lrect).text(lrect.left_center(), egui::Align2::LEFT_CENTER, "Bitcrusher", egui::FontId::proportional(12.5), C_WHITE);
+                });
+                if crush_on != self.config.bitcrush_enabled {
+                    self.config.bitcrush_enabled = crush_on;
+                    self.touch();
+                }
+                let mut bits_v = self.config.bitcrush_bits;
+                if neon_slider(&mut body, "rk_crush_bits", &mut bits_v, 2.0..=16.0, 16.0, "Bits", " бит", bw, 38.0) {
+                    self.config.bitcrush_bits = bits_v.round();
+                    self.dirty = true;
+                }
+                let mut ds_v = self.config.bitcrush_downsample;
+                if neon_slider(&mut body, "rk_crush_down", &mut ds_v, 1.0..=24.0, 1.0, "Downsample", "x", bw, 38.0) {
+                    self.config.bitcrush_downsample = ds_v.round();
+                    self.dirty = true;
+                }
+                body.add_space(8.0);
+                let mut ring_on = self.config.ringmod_enabled;
+                body.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(8.0, 0.0);
+                    module_switch(ui, &mut ring_on);
+                    let (lrect, _lr) = ui.allocate_exact_size(egui::vec2(150.0, 21.0), egui::Sense::hover());
+                    ui.painter().with_clip_rect(lrect).text(lrect.left_center(), egui::Align2::LEFT_CENTER, "Ring Modulator", egui::FontId::proportional(12.5), C_WHITE);
+                });
+                if ring_on != self.config.ringmod_enabled {
+                    self.config.ringmod_enabled = ring_on;
+                    self.touch();
+                }
+                let mut freq_v = self.config.ringmod_freq;
+                if neon_slider(&mut body, "rk_ring_freq", &mut freq_v, 20.0..=1200.0, 220.0, "Freq", " Гц", bw, 38.0) {
+                    self.config.ringmod_freq = freq_v;
+                    self.dirty = true;
+                }
+                let mut pct3 = self.config.ringmod_mix * 100.0;
+                if neon_slider(&mut body, "rk_ring_mix", &mut pct3, 0.0..=100.0, 50.0, "Mix", "%", bw, 38.0) {
+                    self.config.ringmod_mix = (pct3 / 100.0).clamp(0.0, 1.0);
+                    self.dirty = true;
+                }
+                body.add_space(8.0);
+                let mut synth_on = self.config.synth_enabled;
+                body.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(8.0, 0.0);
+                    module_switch(ui, &mut synth_on);
+                    let (lrect, _lr) = ui.allocate_exact_size(egui::vec2(150.0, 21.0), egui::Sense::hover());
+                    ui.painter().with_clip_rect(lrect).text(lrect.left_center(), egui::Align2::LEFT_CENTER, "Voice-to-Synth", egui::FontId::proportional(12.5), C_WHITE);
+                });
+                if synth_on != self.config.synth_enabled {
+                    self.config.synth_enabled = synth_on;
+                    self.touch();
+                }
+                body.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(6.0, 0.0);
+                    let mw = (bw - 24.0) / 5.0;
+                    for (label, mode_v) in [("Off", 0.0f32), ("Hard", 1.0), ("Saw", 2.0), ("Square", 3.0), ("Chord", 4.0)] {
+                        let active = (self.config.synth_mode.round() as i32) == (mode_v as i32);
+                        if glass_btn(ui, label, egui::vec2(mw, 24.0), if active { 1 } else { 0 }, true).clicked() {
+                            self.config.synth_mode = mode_v;
+                            self.touch();
+                        }
+                    }
+                });
+                let (nrect, _nr) = body.allocate_exact_size(egui::vec2(bw, 18.0), egui::Sense::hover());
+                let shownote = crate::dsp::note_name(self.meters.synth_freq());
+                body.painter().with_clip_rect(nrect).text(nrect.left_center(), egui::Align2::LEFT_CENTER, format!("Нота голоса: {}", shownote), egui::FontId::proportional(12.0), C_WHITE);
+                let key_names = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"];
+                let cell_w = bw / 12.0;
+                let mut root_req: Option<f32> = None;
+                body.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(2.0, 0.0);
+                    for semi in 0..12i32 {
+                        let (krect, kresp) = ui.allocate_exact_size(egui::vec2(cell_w - 2.0, 30.0), egui::Sense::click());
+                        let is_black = [1, 3, 6, 8, 10].contains(&semi);
+                        let is_root = (self.config.synth_root.round() as i32) == semi;
+                        let fill = if is_root { rgba(167, 139, 250, 120) } else if is_black { rgba(12, 12, 16, 230) } else { rgba(255, 255, 255, 22) };
+                        let kp = ui.painter();
+                        kp.rect_filled(krect, 4.0, fill);
+                        kp.rect_stroke(krect, 4.0, egui::Stroke::new(1.0, rgba(255, 255, 255, 26)), egui::StrokeKind::Inside);
+                        kp.text(krect.center(), egui::Align2::CENTER_CENTER, key_names[semi as usize], egui::FontId::proportional(9.0), C_WHITE);
+                        if kresp.clicked() {
+                            root_req = Some(semi as f32);
+                        }
+                    }
+                });
+                if let Some(root_v) = root_req {
+                    self.config.synth_root = root_v;
+                    self.touch();
+                }
+            }        });
     }
 }

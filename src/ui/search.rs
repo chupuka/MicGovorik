@@ -1,5 +1,6 @@
 use super::theme::*;
 use super::*;
+use super::pads::fmt_pad_duration;
 use crate::soundpad::myinstants::{myinst_download, myinst_fetch, myinst_url_encode, parse_myinstants};
 
 impl VoiceApp {
@@ -46,7 +47,7 @@ impl VoiceApp {
         body.separator();
         let remaining_height = body.available_height().max(0.0);
         let total_rows = self.myinst_results.len();
-        egui::ScrollArea::vertical()
+        let scroll_out = egui::ScrollArea::vertical()
             .id_salt("myinstants_results")
             .auto_shrink([false, false])
             .max_height(remaining_height)
@@ -73,7 +74,10 @@ impl VoiceApp {
                         egui::vec2((play_rect.left() - gap - row.left()).max(0.0), row.height()),
                     );
                     clipped_cell(ui, title_rect, ("search_title", idx), |child| {
-                        let clean = name.replace(['\r', '\n'], " ");
+                        let mut clean = name.replace(['\r', '\n'], " ");
+                        if let Some(secs) = self.myinst_durations.get(url.as_str()) {
+                            clean = format!("{} · {}", clean, fmt_pad_duration(*secs));
+                        }
                         let resp = child.add_sized(
                             title_rect.size(),
                             egui::Label::new(clean).wrap_mode(egui::TextWrapMode::Truncate),
@@ -112,6 +116,17 @@ impl VoiceApp {
                     }
                 }
             });
+        {
+            let offset_y = scroll_out.state.clamped_offset().y;
+            let remaining = (total_rows as f32) * 34.0 - (offset_y + remaining_height);
+            if remaining < 120.0 && total_rows > 0 && !self.myinst_loading && !self.myinst_loading_more && !self.myinst_end {
+                self.launch_myinst_next_page();
+            }
+        }
+        if self.myinst_loading_more {
+            let (lrect, _lr) = body.allocate_exact_size(egui::vec2(body.available_width(), 18.0), egui::Sense::hover());
+            body.painter().with_clip_rect(lrect).text(lrect.left_center(), egui::Align2::LEFT_CENTER, "Загрузка следующей страницы…", egui::FontId::proportional(11.0), C_MUTED);
+        }
         if search_req {
             self.launch_myinst_search();
         }
@@ -131,10 +146,14 @@ impl VoiceApp {
             return;
         }
         let q = self.myinst_query.trim().to_string();
+        self.myinst_active_query = q.clone();
+        self.myinst_page = 1;
+        self.myinst_end = false;
+        self.myinst_loading_more = false;
         let url = if q.is_empty() {
-            String::from("https://myinstants.com/en/index/us/")
+            String::from("https://myinstants.com/en/index/us/?page=1")
         } else {
-            format!("https://myinstants.com/en/search/?name={}", myinst_url_encode(&q))
+            format!("https://myinstants.com/en/search/?name={}&page=1", myinst_url_encode(&q))
         };
         let (tx, rx) = std::sync::mpsc::channel();
         self.myinst_rx = Some(rx);
@@ -143,6 +162,30 @@ impl VoiceApp {
         std::thread::spawn(move || {
             let msg = match myinst_fetch(&url) {
                 Ok(html) => MyinstMsg::Results(parse_myinstants(&html)),
+                Err(e) => MyinstMsg::Failed(e),
+            };
+            let _ = tx.send(msg);
+        });
+    }
+
+    pub(super) fn launch_myinst_next_page(&mut self) {
+        if self.myinst_loading || self.myinst_loading_more || self.myinst_end {
+            return;
+        }
+        self.myinst_page += 1;
+        let page = self.myinst_page;
+        let q = self.myinst_active_query.clone();
+        let url = if q.is_empty() {
+            format!("https://myinstants.com/en/index/us/?page={page}")
+        } else {
+            format!("https://myinstants.com/en/search/?name={}&page={page}", myinst_url_encode(&q))
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.myinst_rx = Some(rx);
+        self.myinst_loading_more = true;
+        std::thread::spawn(move || {
+            let msg = match myinst_fetch(&url) {
+                Ok(html) => MyinstMsg::ResultsMore(parse_myinstants(&html)),
                 Err(e) => MyinstMsg::Failed(e),
             };
             let _ = tx.send(msg);
@@ -158,7 +201,7 @@ impl VoiceApp {
         std::thread::spawn(move || {
             let msg = match myinst_download(&url, 16 * 1024 * 1024) {
                 Ok(bytes) => match crate::soundpad::decode_bytes(bytes, "mp3") {
-                    Ok(clip) => MyinstMsg::PreviewReady(clip.samples),
+                    Ok(clip) => MyinstMsg::PreviewReady(url.clone(), clip.samples),
                     Err(e) => MyinstMsg::Failed(format!("Не удалось декодировать звук: {e}")),
                 },
                 Err(e) => MyinstMsg::Failed(e),
@@ -210,8 +253,25 @@ impl VoiceApp {
                     self.myinst_preview_until = None;
                     self.myinst_status = format!("Найдено: {}", self.myinst_results.len());
                 }
-                MyinstMsg::PreviewReady(samples) => {
+                MyinstMsg::ResultsMore(list) => {
+                    self.myinst_loading_more = false;
+                    let mut seen: std::collections::HashSet<String> = self.myinst_results.iter().map(|(_, u)| u.clone()).collect();
+                    let mut added = 0usize;
+                    for item in list {
+                        if seen.insert(item.1.clone()) {
+                            self.myinst_results.push(item);
+                            added += 1;
+                        }
+                    }
+                    if added == 0 {
+                        self.myinst_end = true;
+                    }
+                    self.myinst_status = format!("Найдено: {}", self.myinst_results.len());
+                }
+                MyinstMsg::PreviewReady(purl, samples) => {
                     let secs = samples.len() as f32 / 48000.0;
+                    self.myinst_durations.insert(purl.clone(), secs);
+                    self.myinst_preview_url = Some(purl);
                     self.soundpad.preview(samples);
                     self.myinst_status = String::from("Предпрослушка…");
                     self.myinst_preview_until = Some(Instant::now() + Duration::from_secs_f32(secs));
@@ -242,6 +302,7 @@ impl VoiceApp {
                 }
                 MyinstMsg::Failed(e) => {
                     self.myinst_loading = false;
+                    self.myinst_loading_more = false;
                     self.myinst_preview_until = None;
                     self.myinst_status = e;
                 }

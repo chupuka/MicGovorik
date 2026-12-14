@@ -6,11 +6,14 @@ use std::sync::atomic::Ordering;
 mod clean;
 mod eq;
 mod fx;
+mod synth;
 
 pub use fx::BrickwallLimiter;
+pub use synth::note_name;
 use clean::{time_coeff, Agc, Gate, RnDenoise, RN_FRAME};
 use eq::{Band, BandKind, Equalizer};
-use fx::{Compressor, PitchShifter, RadioEffect, ReverbEffect, Saturation};
+use fx::{Bitcrusher, Compressor, Distortion, PitchShifter, RadioEffect, ReverbEffect, RingMod, Saturation};
+use synth::VoiceSynth;
 
 pub struct Processor {
     rn: RnDenoise,
@@ -25,6 +28,10 @@ pub struct Processor {
     saturation: Saturation,
     radio: RadioEffect,
     reverb: ReverbEffect,
+    distortion: Distortion,
+    bitcrush: Bitcrusher,
+    ringmod: RingMod,
+    synth: VoiceSynth,
     prev_gate_open: bool,
 }
 
@@ -43,6 +50,10 @@ impl Processor {
             saturation: Saturation::new(),
             radio: RadioEffect::new(),
             reverb: ReverbEffect::new(),
+            distortion: Distortion::new(),
+            bitcrush: Bitcrusher::new(),
+            ringmod: RingMod::new(),
+            synth: VoiceSynth::new(),
             prev_gate_open: false,
         }
     }
@@ -163,6 +174,10 @@ impl Processor {
             x = self.pitch.process(x, p.pitch_enabled, p.pitch_semitones, p.pitch_mix);
             x = self.saturation.process(x, p.saturation_enabled, p.saturation_drive, p.saturation_mix);
             x = self.radio.process(x, p.radio_enabled, p.radio_drive, p.radio_mix, p.radio_noise);
+            x = self.synth.process(x, p.synth_enabled, p.synth_mode, p.synth_root);
+            x = self.distortion.process(x, p.distortion_enabled, p.distortion_mode, p.distortion_drive, p.distortion_mix);
+            x = self.bitcrush.process(x, p.bitcrush_enabled, p.bitcrush_bits, p.bitcrush_downsample);
+            x = self.ringmod.process(x, p.ringmod_enabled, p.ringmod_freq, p.ringmod_mix);
             x = self.comp.process(x, p.comp_enabled, p.comp_threshold_db, p.comp_ratio, comp_atk, comp_rel, makeup);
             x = self.reverb.process(x, p.reverb_enabled, p.reverb_room_size, p.reverb_damping, p.reverb_mix);
             out_peak = out_peak.max(x.abs());
@@ -174,6 +189,8 @@ impl Processor {
         meters.agc_gain_db.store(self.agc.gain_db.to_bits(), Ordering::Relaxed);
         meters.noise_vad.store(self.rn.vad.to_bits(), Ordering::Relaxed);
         meters.gate_open.store(self.gate.open, Ordering::Relaxed);
+        self.synth.track();
+        meters.synth_freq.store(self.synth.freq().to_bits(), Ordering::Relaxed);
     }
 }
 
@@ -181,7 +198,8 @@ impl Processor {
 mod tests {
     use super::*;
     use super::clean::{RnDenoise, RN_FRAME};
-    use super::fx::{Compressor, PitchShifter, RadioEffect, ReverbEffect, Saturation};
+    use super::fx::{Bitcrusher, Compressor, Distortion, PitchShifter, RadioEffect, ReverbEffect, RingMod, Saturation};
+    use super::synth::VoiceSynth;
     use crate::state::Config;
 
     #[test]
@@ -238,6 +256,10 @@ mod tests {
         let mut radio = RadioEffect::new();
         let mut reverb = ReverbEffect::new();
         let mut comp = Compressor::new();
+        let mut dist = Distortion::new();
+        let mut crush = Bitcrusher::new();
+        let mut ring = RingMod::new();
+        let mut synth = VoiceSynth::new();
         for n in 0..4800 {
             let x = 0.6f32 * (n as f32 * 0.02).sin();
             let _ = pitch.process(x, true, 5.0, 1.0);
@@ -246,6 +268,10 @@ mod tests {
             assert_eq!(radio.process(x, false, 0.9, 1.0, true), x);
             assert_eq!(reverb.process(x, false, 0.9, 0.5, 0.8), x);
             assert_eq!(comp.process(x, false, -10.0, 4.0, 0.99, 0.99, 2.0), x);
+            assert_eq!(dist.process(x, false, 1.0, 0.8, 1.0), x);
+            assert_eq!(crush.process(x, false, 4.0, 8.0), x);
+            assert_eq!(ring.process(x, false, 440.0, 1.0), x);
+            assert_eq!(synth.process(x, false, 2.0, 0.0), x);
         }
     }
 

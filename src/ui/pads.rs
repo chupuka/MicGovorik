@@ -1,6 +1,11 @@
 use super::theme::*;
 use super::*;
 
+pub(super) fn fmt_pad_duration(secs: f32) -> String {
+    let t = secs.max(0.0).round() as u32;
+    format!("{}:{:02}", t / 60, t % 60)
+}
+
 impl VoiceApp {
     pub(super) fn soundpad_section(&mut self, ui: &mut egui::Ui, rect: egui::Rect) {
         ui.add_space(12.0);
@@ -97,7 +102,7 @@ impl VoiceApp {
             let accent = egui::Color32::from_rgb(snap.color[0], snap.color[1], snap.color[2]);
             let painter = ui.painter();
             let is_empty_early = snap.path.is_none() && matches!(snap.status, PadStatus::Empty);
-            let fill = if is_empty_early { rgba(255, 255, 255, 5) } else if is_selected { rgba(255, 255, 255, 20) } else { rgba(255, 255, 255, 13) };
+            let fill = if is_empty_early { rgba(255, 255, 255, 5) } else if snap.playing { with_alpha(accent, 140) } else if tile_resp.hovered() { with_alpha(accent, 89) } else if is_selected { with_alpha(accent, 76) } else { with_alpha(accent, 51) };
             painter.rect_filled(trect, 10.0, fill);
             painter.rect_stroke(trect, 10.0, egui::Stroke::new(1.0, if is_empty_early { rgba(255, 255, 255, 8) } else if is_selected { rgba(255, 255, 255, 170) } else { rgba(255, 255, 255, 12) }), egui::StrokeKind::Inside);
             if snap.playing {
@@ -115,12 +120,18 @@ impl VoiceApp {
                 let wchars = (name_w / 6.2).max(4.0) as usize;
                 let nrect = egui::Rect::from_min_size(egui::pos2(trect.left() + 8.0, trect.top() + 5.0), egui::vec2(name_w, 15.0));
                 painter.with_clip_rect(nrect).text(nrect.left_center(), egui::Align2::LEFT_CENTER, truncate_chars(&name_text, wchars), egui::FontId::proportional(11.5), C_TEXT);
+                if tile_h < 54.0 {
+                    if let Some(secs) = snap.clip_seconds {
+                        let drect = egui::Rect::from_min_size(egui::pos2(trect.left() + 8.0, trect.bottom() - 24.0), egui::vec2(40.0, 12.0));
+                        painter.with_clip_rect(drect).text(drect.left_center(), egui::Align2::LEFT_CENTER, fmt_pad_duration(secs), egui::FontId::monospace(9.5), C_MUTED);
+                    }
+                }
                 if tile_h >= 54.0 {
                     let (status_text, status_color) = match &snap.status {
                         PadStatus::Empty => (String::from("Пустой"), C_MUTED),
                         PadStatus::Loading => (String::from("Загрузка…"), C_AMBER),
                         PadStatus::Ready => {
-                            let secs = snap.clip_seconds.map(|s| format!("Готово · {s:.1} с")).unwrap_or_else(|| String::from("Готово"));
+                            let secs = snap.clip_seconds.map(|s| format!("Готово · {}", fmt_pad_duration(s))).unwrap_or_else(|| String::from("Готово"));
                             (secs, C_MINT)
                         }
                         PadStatus::Failed(msg) => (truncate_chars(msg, 26), C_RED),

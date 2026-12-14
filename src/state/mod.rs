@@ -212,8 +212,8 @@ macro_rules! dsp_shared {
 }
 
 dsp_shared! {
-    bools: [bypass, noise_enabled, hp_enabled, low_shelf_enabled, mid_enabled, high_shelf_enabled, gate_enabled, comp_enabled, agc_enabled, pitch_enabled, saturation_enabled, radio_enabled, radio_noise, radio_roger, reverb_enabled, lowmid_enabled, presence_enabled],
-    floats: [input_gain_db, noise_mix, hp_freq, low_shelf_gain_db, low_shelf_freq, low_shelf_s, mid_freq, mid_gain_db, mid_q, high_shelf_gain_db, high_shelf_freq, high_shelf_s, gate_threshold_db, gate_attack_ms, gate_release_ms, comp_threshold_db, comp_ratio, comp_attack_ms, comp_release_ms, comp_makeup_db, agc_target_db, pitch_semitones, pitch_mix, saturation_drive, saturation_mix, radio_drive, radio_mix, reverb_room_size, reverb_damping, reverb_mix, lowmid_freq, lowmid_gain_db, lowmid_q, presence_freq, presence_gain_db, presence_q],
+    bools: [bypass, noise_enabled, hp_enabled, low_shelf_enabled, mid_enabled, high_shelf_enabled, gate_enabled, comp_enabled, agc_enabled, pitch_enabled, saturation_enabled, radio_enabled, radio_noise, radio_roger, reverb_enabled, lowmid_enabled, presence_enabled, distortion_enabled, bitcrush_enabled, ringmod_enabled, synth_enabled],
+    floats: [input_gain_db, noise_mix, hp_freq, low_shelf_gain_db, low_shelf_freq, low_shelf_s, mid_freq, mid_gain_db, mid_q, high_shelf_gain_db, high_shelf_freq, high_shelf_s, gate_threshold_db, gate_attack_ms, gate_release_ms, comp_threshold_db, comp_ratio, comp_attack_ms, comp_release_ms, comp_makeup_db, agc_target_db, pitch_semitones, pitch_mix, saturation_drive, saturation_mix, radio_drive, radio_mix, reverb_room_size, reverb_damping, reverb_mix, lowmid_freq, lowmid_gain_db, lowmid_q, presence_freq, presence_gain_db, presence_q, distortion_mode, distortion_drive, distortion_mix, bitcrush_bits, bitcrush_downsample, ringmod_freq, ringmod_mix, synth_mode, synth_root],
     extra_bools: [monitor_enabled, voice_muted, pad_muted],
     extra_floats: [output_gain_db, monitor_gain_db]
 }
@@ -238,6 +238,7 @@ pub struct Meters {
     pub in_fill_samples: AtomicU32,
     pub raw_input_peak: AtomicU32,
     pub raw_input_rms_db: AtomicU32,
+    pub synth_freq: AtomicU32,
     pub calib_command: AtomicU32,
     pub calib_status: AtomicU32,
     pub calib_error: AtomicU32,
@@ -267,6 +268,7 @@ impl Meters {
             in_fill_samples: AtomicU32::new(0),
             raw_input_peak: AtomicU32::new(0),
             raw_input_rms_db: AtomicU32::new(0),
+            synth_freq: AtomicU32::new(0),
             calib_command: AtomicU32::new(0),
             calib_status: AtomicU32::new(0),
             calib_error: AtomicU32::new(0),
@@ -322,6 +324,7 @@ impl Meters {
     pub fn raw_input_peak(&self) -> f32 { load_f32(&self.raw_input_peak) }
 
     pub fn raw_input_rms_db(&self) -> f32 { load_f32(&self.raw_input_rms_db) }
+    pub fn synth_freq(&self) -> f32 { load_f32(&self.synth_freq) }
 
 }
 
