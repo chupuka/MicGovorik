@@ -1797,6 +1797,7 @@ impl VoiceApp {
                 }
                 TrayAction::ToggleMonitor => {
                     self.config.monitor_enabled = !self.config.monitor_enabled;
+                    self.engine.set_monitor_enabled(self.config.monitor_enabled);
                     if self.config.monitor_enabled && !self.engine.mon_ok {
                         self.needs_restart = true;
                     }
@@ -2056,6 +2057,7 @@ impl VoiceApp {
         }
         if mon_clicked {
             self.config.monitor_enabled = !self.config.monitor_enabled;
+            self.engine.set_monitor_enabled(self.config.monitor_enabled);
             if self.config.monitor_enabled && !self.engine.mon_ok {
                 self.needs_restart = true;
             }
@@ -2406,6 +2408,7 @@ impl VoiceApp {
             }
             if left {
                 self.config.monitor_enabled = !self.config.monitor_enabled;
+                self.engine.set_monitor_enabled(self.config.monitor_enabled);
                 if self.config.monitor_enabled && !self.engine.mon_ok {
                     self.needs_restart = true;
                 }

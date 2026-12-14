@@ -9,7 +9,7 @@ use rubato::audioadapter::{Adapter, AdapterMut};
 use rubato::audioadapter_buffers::owned::InterleavedOwned;
 use rubato::{Adjustable, Async, FixedAsync, Resampler, SincInterpolationParameters, WindowFunction};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -655,7 +655,7 @@ fn push_block(prod: &mut HeapProd<f32>, block: &[f32]) -> bool {
     prod.vacant_len() >= block.len() && prod.push_slice(block) == block.len()
 }
 
-fn dsp_loop(mut cons_in: HeapCons<f32>, mut prod_out: HeapProd<f32>, mut prod_mon: HeapProd<f32>, mut prod_ui_out: HeapProd<f32>, in_rate: u32, running: Arc<AtomicBool>, shared: Arc<SharedParams>, meters: Arc<Meters>, err_in: Arc<AtomicBool>, wake_slot: Arc<std::sync::OnceLock<std::thread::Thread>>, mut pacing: Pacing, monitor_routed: bool, pad_rt: Option<Arc<PadRtState>>, pad_session: Option<(HeapCons<RtCommand>, HeapProd<Arc<Vec<f32>>>)>, err_out: Arc<AtomicBool>, err_mon: Arc<AtomicBool>, mon_drift: Arc<AtomicBool>) {
+fn dsp_loop(mut cons_in: HeapCons<f32>, mut prod_out: HeapProd<f32>, prod_mon_slot: Arc<Mutex<Option<HeapProd<f32>>>>, mut prod_ui_out: HeapProd<f32>, in_rate: u32, running: Arc<AtomicBool>, shared: Arc<SharedParams>, meters: Arc<Meters>, err_in: Arc<AtomicBool>, wake_slot: Arc<std::sync::OnceLock<std::thread::Thread>>, mut pacing: Pacing, pad_rt: Option<Arc<PadRtState>>, pad_session: Option<(HeapCons<RtCommand>, HeapProd<Arc<Vec<f32>>>)>, err_out: Arc<AtomicBool>, err_mon: Arc<AtomicBool>, mon_drift: Arc<AtomicBool>) {
     let _ = wake_slot.set(std::thread::current());
     let mut guard = ProAudioThreadGuard::new();
     guard.ensure();
@@ -677,7 +677,7 @@ fn dsp_loop(mut cons_in: HeapCons<f32>, mut prod_out: HeapProd<f32>, mut prod_mo
     let mut next_tick = Instant::now() + Duration::from_millis(10);
     while running.load(Ordering::Relaxed) {
         if pacing == Pacing::Main && err_out.load(Ordering::Relaxed) {
-            if monitor_routed {
+            if prod_mon_slot.lock().map(|s| s.is_some()).unwrap_or(false) {
                 pacing = Pacing::Monitor;
                 mon_drift.store(false, Ordering::Relaxed);
             } else {
@@ -697,9 +697,21 @@ fn dsp_loop(mut cons_in: HeapCons<f32>, mut prod_out: HeapProd<f32>, mut prod_mo
                 }
             }
             Pacing::Monitor => {
-                if monitor_routed && prod_mon.occupied_len() > MON_GATE {
-                    std::thread::park_timeout(Duration::from_millis(1));
-                    continue;
+                let mon_occupied = prod_mon_slot.lock().map(|s| s.as_ref().map(|p| p.occupied_len())).unwrap_or(None);
+                match mon_occupied {
+                    Some(occupied) if occupied > MON_GATE => {
+                        std::thread::park_timeout(Duration::from_millis(1));
+                        continue;
+                    }
+                    Some(_) => {}
+                    None => {
+                        let now = Instant::now();
+                        if now < next_tick {
+                            std::thread::park_timeout(next_tick - now);
+                            continue;
+                        }
+                        next_tick = now + Duration::from_millis(10);
+                    }
                 }
             }
             Pacing::Timer => {
@@ -757,10 +769,13 @@ fn dsp_loop(mut cons_in: HeapCons<f32>, mut prod_out: HeapProd<f32>, mut prod_mo
         if !push_block(&mut prod_out, &main_mix) {
             meters.dropped_main_blocks.fetch_add(1, Ordering::Relaxed);
         }
-        if monitor_routed {
-            monitor_limiter.process_block(&mut monitor_mix);
-            if !push_block(&mut prod_mon, &monitor_mix) {
-                meters.dropped_monitor_blocks.fetch_add(1, Ordering::Relaxed);
+        {
+            let mut mon_slot = prod_mon_slot.lock().unwrap();
+            if let Some(prod_mon) = mon_slot.as_mut() {
+                monitor_limiter.process_block(&mut monitor_mix);
+                if !push_block(prod_mon, &monitor_mix) {
+                    meters.dropped_monitor_blocks.fetch_add(1, Ordering::Relaxed);
+                }
             }
         }
         let _ = push_block(&mut prod_ui_out, &main_mix);
@@ -803,7 +818,11 @@ pub struct AudioEngine {
     ui_in_cons: Option<HeapCons<f32>>,
     ui_out_cons: Option<HeapCons<f32>>,
     out_sink_cons: Option<HeapCons<f32>>,
-    mon_sink_cons: Option<HeapCons<f32>>,
+    mon_stream: Option<cpal::Stream>,
+    mon_prod_slot: Option<Arc<Mutex<Option<HeapProd<f32>>>>>,
+    mon_drift: Arc<AtomicBool>,
+    monitor_device_name: Option<String>,
+    mon_blocked_same_ep: bool,
     probe_prod: Option<HeapProd<f32>>,
     probe_cons: Option<HeapCons<f32>>,
     probe_cons_rx: Option<std::sync::mpsc::Receiver<(HeapCons<f32>, f32, u32, u32, bool)>>,
@@ -837,7 +856,11 @@ impl AudioEngine {
             ui_in_cons: None,
             ui_out_cons: None,
             out_sink_cons: None,
-            mon_sink_cons: None,
+            mon_stream: None,
+            mon_prod_slot: None,
+            mon_drift: Arc::new(AtomicBool::new(true)),
+            monitor_device_name: None,
+            mon_blocked_same_ep: false,
             probe_prod: None,
             probe_cons: None,
             probe_cons_rx: None,
@@ -956,65 +979,39 @@ impl AudioEngine {
             }
         }
         let monitor_wanted = self.shared.monitor_enabled.load(Ordering::Relaxed) || self.pad_control.as_ref().map(|c| c.pad_monitor()).unwrap_or(false);
-        let mon_drift = Arc::new(AtomicBool::new(true));
-        let mut mon_stream: Option<cpal::Stream> = None;
-        let mut prod_mon: Option<HeapProd<f32>> = None;
-        let mut mon_note = String::new();
-        if same_ep {
-            mon_note = format!(" · прослушка отдельно невозможна: тот же endpoint «{main_desc}»");
+        self.mon_blocked_same_ep = same_ep;
+        self.monitor_device_name = monitor_name.map(|s| s.to_string());
+        self.mon_drift.store(true, Ordering::Relaxed);
+        let mon_prod_slot = Arc::new(Mutex::new(None::<HeapProd<f32>>));
+        self.mon_prod_slot = Some(mon_prod_slot.clone());
+        let mon_note = if same_ep {
+            format!(" · прослушка отдельно невозможна: тот же endpoint «{main_desc}»")
         } else if !monitor_wanted {
-            mon_note = String::from(" · прослушка выключена");
+            String::from(" · прослушка выключена")
         } else {
-            match mon_dev {
-                Some(mdev) => {
-                    let mdesc = mdev.to_string();
-                    let mut last_err = String::from("нет подходящих конфигураций устройства");
-                    for (cfg, fmt) in output_candidates(&mdev) {
-                        let mon_rb = HeapRb::<f32>::new(MON_CAPACITY);
-                        let (prod_candidate, cons_candidate) = mon_rb.split();
-                        match build_output_by_fmt(&mdev, cfg, fmt, cons_candidate, mon_drift.clone(), self.mon_error.clone()) {
-                            Ok(s) => {
-                                mon_stream = Some(s);
-                                prod_mon = Some(prod_candidate);
-                                mon_note = format!(" · прослушка: {mdesc}");
-                                break;
-                            }
-                            Err(e) => { last_err = e; }
-                        }
-                    }
-                    if mon_stream.is_none() {
-                        errors.push(format!("Прослушка «{mdesc}»: {last_err}"));
-                        mon_note = String::from(" · прослушка недоступна");
-                    }
-                }
+            match &mon_dev {
+                Some(mdev) => format!(" · прослушка: {}", mdev),
                 None => {
                     if monitor_name.is_some() {
                         errors.push(String::from("Прослушка: устройство не найдено"));
                     }
-                    mon_note = String::from(" · прослушка недоступна");
+                    String::from(" · прослушка недоступна")
                 }
             }
-        }
+        };
+        let monitor_initial = monitor_wanted && mon_dev.is_some() && !same_ep;
         let mut streams: Vec<cpal::Stream> = Vec::new();
         let mut failed_in = false;
         let mut failed_out = false;
         let mut played_in = false;
         let mut played_out = false;
-        let mut played_mon = false;
+        let played_mon = monitor_initial;
         if let Some(s) = out_stream {
             match s.play() {
                 Ok(()) => { streams.push(s); played_out = true; }
                 Err(e) => {
                     errors.push(format!("Выход в Discord (VB-CABLE) «{main_desc}»: поток запущен не был: {e}"));
                     failed_out = true;
-                }
-            }
-        }
-        if let Some(s) = mon_stream {
-            match s.play() {
-                Ok(()) => { streams.push(s); played_mon = true; }
-                Err(e) => {
-                    errors.push(format!("Прослушка: поток запущен не был: {e}"));
                 }
             }
         }
@@ -1044,12 +1041,6 @@ impl AudioEngine {
             prod_out = Some(p);
             self.out_sink_cons = Some(c);
         }
-        if prod_mon.is_none() {
-            let mon_rb = HeapRb::<f32>::new(MON_CAPACITY);
-            let (p, c) = mon_rb.split();
-            prod_mon = Some(p);
-            self.mon_sink_cons = Some(c);
-        }
         let cons_in = match cons_in {
             Some(c) => c,
             None => {
@@ -1066,15 +1057,6 @@ impl AudioEngine {
                 p
             }
         };
-        let prod_mon = match prod_mon {
-            Some(p) => p,
-            None => {
-                let mon_rb = HeapRb::<f32>::new(MON_CAPACITY);
-                let (p, c) = mon_rb.split();
-                self.mon_sink_cons = Some(c);
-                p
-            }
-        };
         let ui_out_rb = HeapRb::<f32>::new(UI_CAPACITY);
         let (prod_ui_out, cons_ui_out) = ui_out_rb.split();
         self.ui_out_cons = Some(cons_ui_out);
@@ -1087,9 +1069,8 @@ impl AudioEngine {
         } else {
             Pacing::Timer
         };
-        let monitor_routed = played_mon;
         if pacing == Pacing::Monitor {
-            mon_drift.store(false, Ordering::Relaxed);
+            self.mon_drift.store(false, Ordering::Relaxed);
         }
         let pad_session = self.pad_control.as_ref().map(|control| control.attach());
         let pad_rt = self.pad_control.as_ref().map(|control| control.rt_state());
@@ -1099,10 +1080,14 @@ impl AudioEngine {
         let err_in = self.in_error.clone();
         let out_error = self.out_error.clone();
         let mon_error = self.mon_error.clone();
+        let mon_drift = self.mon_drift.clone();
         let handle = std::thread::spawn(move || {
-            dsp_loop(cons_in, prod_out, prod_mon, prod_ui_out, in_rate, running, shared, meters, err_in, wake_slot.clone(), pacing, monitor_routed, pad_rt, pad_session, out_error, mon_error, mon_drift);
+            dsp_loop(cons_in, prod_out, mon_prod_slot, prod_ui_out, in_rate, running, shared, meters, err_in, wake_slot.clone(), pacing, pad_rt, pad_session, out_error, mon_error, mon_drift);
         });
         self.dsp_handle = Some(handle);
+        if monitor_wanted {
+            self.open_monitor_stream();
+        }
         self.last_error = errors.join("\n");
         let pace_note = if pacing == Pacing::Timer { " · выходной поток недоступен, таймерный fallback" } else { "" };
         let status = if errors.is_empty() {
@@ -1126,11 +1111,65 @@ impl AudioEngine {
         self.ui_in_cons = None;
         self.ui_out_cons = None;
         self.out_sink_cons = None;
-        self.mon_sink_cons = None;
+        self.mon_stream = None;
+        if let Some(slot) = &self.mon_prod_slot {
+            *slot.lock().unwrap() = None;
+        }
         self.probe_prod = None;
         self.main_ok = false;
         self.in_ok = false;
         self.out_ok = false;
+        self.mon_ok = false;
+    }
+
+    pub fn set_monitor_enabled(&mut self, enabled: bool) {
+        if enabled {
+            if self.mon_stream.is_none() {
+                self.open_monitor_stream();
+            }
+        } else if let Some(stream) = self.mon_stream.take() {
+            drop(stream);
+            if let Some(slot) = &self.mon_prod_slot {
+                *slot.lock().unwrap() = None;
+            }
+            self.mon_ok = false;
+        }
+    }
+
+    fn open_monitor_stream(&mut self) {
+        if self.mon_stream.is_some() || self.mon_blocked_same_ep {
+            return;
+        }
+        let host = cpal::default_host();
+        let Some(mdev) = find_monitor_output_device(&host, self.monitor_device_name.as_deref()) else {
+            self.last_error = String::from("Прослушка: устройство не найдено");
+            self.mon_ok = false;
+            return;
+        };
+        let mut last_err = String::from("нет подходящих конфигураций устройства");
+        for (cfg, fmt) in output_candidates(&mdev) {
+            let mon_rb = HeapRb::<f32>::new(MON_CAPACITY);
+            let (prod_candidate, cons_candidate) = mon_rb.split();
+            match build_output_by_fmt(&mdev, cfg, fmt, cons_candidate, self.mon_drift.clone(), self.mon_error.clone()) {
+                Ok(stream) => match stream.play() {
+                    Ok(()) => {
+                        if let Some(slot) = &self.mon_prod_slot {
+                            *slot.lock().unwrap() = Some(prod_candidate);
+                        }
+                        self.mon_stream = Some(stream);
+                        self.mon_ok = true;
+                        return;
+                    }
+                    Err(e) => {
+                        last_err = format!("поток запущен не был: {e}");
+                    }
+                },
+                Err(e) => {
+                    last_err = e;
+                }
+            }
+        }
+        self.last_error = format!("Прослушка: {last_err}");
         self.mon_ok = false;
     }
 
@@ -1145,10 +1184,6 @@ impl AudioEngine {
 
     pub fn drain_sink(&mut self) {
         if let Some(c) = self.out_sink_cons.as_mut() {
-            let mut scratch = [0.0f32; 512];
-            while c.pop_slice(&mut scratch) > 0 {}
-        }
-        if let Some(c) = self.mon_sink_cons.as_mut() {
             let mut scratch = [0.0f32; 512];
             while c.pop_slice(&mut scratch) > 0 {}
         }
