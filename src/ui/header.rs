@@ -276,6 +276,7 @@ impl VoiceApp {
         let buttons_total: f32 = button_widths.iter().sum();
         let selector_width = ((width - buttons_total - 5.0 * gap) * 0.5).max(0.0);
         let mut dev_changed = false;
+        let mut out_was_vban = false;
         let mut mon_clicked = false;
         let mut rack_clicked = false;
         let mut tray_clicked = false;
@@ -336,6 +337,7 @@ impl VoiceApp {
         });
         clipped_cell(ui, output_rect, "header_output", |child| {
             child.spacing_mut().button_padding = egui::vec2(3.0 * scale, 2.0);
+            out_was_vban = self.config.output_device.as_deref() == Some(crate::audio::VBAN_CONFIG_KEY);
             let mut out_list: Vec<String> = self.output_devices.clone();
             out_list.insert(0, crate::audio::VBAN_DISPLAY_NAME.to_string());
             let mut out_display = if self.config.output_device.as_deref() == Some(crate::audio::VBAN_CONFIG_KEY) {
@@ -414,7 +416,12 @@ impl VoiceApp {
             close_clicked = true;
         }
         if dev_changed {
-            self.needs_restart = true;
+            let out_now_vban = self.config.output_device.as_deref() == Some(crate::audio::VBAN_CONFIG_KEY);
+            if out_was_vban || out_now_vban {
+                self.restart_engine();
+            } else {
+                self.needs_restart = true;
+            }
             self.touch();
         }
         if mon_clicked {

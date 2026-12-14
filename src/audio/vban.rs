@@ -54,16 +54,17 @@ fn thread_main(mut cons: HeapCons<f32>, err_flag: Arc<AtomicBool>, stop: Arc<Ato
             return;
         }};
     }
-    let socket = match UdpSocket::bind("0.0.0.0:0") {
+    let socket = match UdpSocket::bind("127.0.0.1:0") {
         Ok(s) => s,
         Err(e) => fail!(format!("VBAN bind UDP: {e}")),
     };
     if let Err(e) = socket.set_nonblocking(true) {
         fail!(format!("VBAN set_nonblocking: {e}"));
     }
-    if let Err(e) = socket.connect(TARGET) {
-        fail!(format!("VBAN connect {TARGET}: {e}"));
-    }
+    let target_addr: std::net::SocketAddr = match TARGET.parse() {
+        Ok(a) => a,
+        Err(e) => fail!(format!("VBAN адрес {TARGET}: {e}")),
+    };
     let state_opt = OutputResampler::new(48000);
     let mut state = match state_opt {
         Some(s) => s,
@@ -83,7 +84,7 @@ fn thread_main(mut cons: HeapCons<f32>, err_flag: Arc<AtomicBool>, stop: Arc<Ato
         for half in 0..2 {
             let len = build_packet(&mut buf, &tmp[half * SAMPLES_PER_PACKET..(half + 1) * SAMPLES_PER_PACKET], frame_counter);
             frame_counter = frame_counter.wrapping_add(1);
-            match socket.send(&buf[..len]) {
+            match socket.send_to(&buf[..len], target_addr) {
                 Ok(_) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
                 Err(_) => {
@@ -151,6 +152,58 @@ mod tests {
         assert_eq!(s1, -32767);
         assert_eq!(s2, 0);
         assert_eq!(s3, 16383);
+    }
+
+    #[test]
+    fn sender_thread_emits_udp_packets() {
+        let Ok(listener) = UdpSocket::bind("127.0.0.1:6980") else {
+            return;
+        };
+        listener.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let rb = ringbuf::HeapRb::<f32>::new(4800);
+        let (mut prod, cons) = rb.split();
+        use ringbuf::traits::{Producer, Split};
+        let stop = Arc::new(AtomicBool::new(false));
+        let err = Arc::new(AtomicBool::new(false));
+        let (handle, rate, _label) = try_start(cons, err.clone(), stop.clone()).unwrap();
+        assert_eq!(rate, 48000);
+        let _ = prod.push_slice(&vec![0.5f32; 9600]);
+        let mut buf = [0u8; 2048];
+        let (n, _addr) = listener.recv_from(&mut buf).unwrap();
+        assert_eq!(n, 988);
+        assert_eq!(&buf[0..4], b"VBAN");
+        assert_eq!(buf[4], 3);
+        assert_eq!(buf[5], 239);
+        assert_eq!(buf[6], 1);
+        assert_eq!(buf[7], 1);
+        assert_eq!(&buf[8..18], b"MicGovorik");
+        let counter0 = u32::from_le_bytes(buf[24..28].try_into().unwrap());
+        let (n2, _addr2) = listener.recv_from(&mut buf).unwrap();
+        assert_eq!(n2, 988);
+        let counter1 = u32::from_le_bytes(buf[24..28].try_into().unwrap());
+        assert_eq!(counter1, counter0.wrapping_add(1));
+        let mut nonzero_packets = 0usize;
+        let mut first_nonzero_sample: i16 = 0;
+        for _ in 0..40 {
+            let (n, _a) = listener.recv_from(&mut buf).unwrap();
+            assert_eq!(n, 988);
+            for off in (28..988).step_by(2) {
+                let s = i16::from_le_bytes(buf[off..off + 2].try_into().unwrap());
+                if s != 0 {
+                    nonzero_packets += 1;
+                    first_nonzero_sample = s;
+                    break;
+                }
+            }
+            if nonzero_packets > 0 {
+                break;
+            }
+        }
+        assert!(nonzero_packets > 0);
+        assert!(first_nonzero_sample.abs() > 0);
+
+        stop.store(true, Ordering::Relaxed);
+        let _ = handle.join();
     }
 
     #[test]
