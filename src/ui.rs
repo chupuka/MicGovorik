@@ -1441,7 +1441,7 @@ impl VoiceApp {
             (c.radio_mix - cfg.radio_mix.clamp(0.0, 1.0)).abs() <= 0.01 && c.radio_noise == cfg.radio_noise && c.radio_roger == cfg.radio_roger && c.reverb_enabled == cfg.reverb_enabled &&
             (c.reverb_room_size - cfg.reverb_room_size.clamp(0.0, 1.0)).abs() <= 0.01 && (c.reverb_damping - cfg.reverb_damping.clamp(0.0, 1.0)).abs() <= 0.01 &&
             (c.reverb_mix - cfg.reverb_mix.clamp(0.0, 1.0)).abs() <= 0.01 && (c.output_gain_db - cfg.output_gain_db.clamp(-30.0, 12.0)).abs() <= 0.05 &&
-            (c.monitor_gain_db - cfg.monitor_gain_db.clamp(-30.0, 12.0)).abs() <= 0.05 && c.voice_muted == cfg.voice_muted && c.lowmid_enabled == cfg.lowmid_enabled && c.presence_enabled == cfg.presence_enabled && (c.lowmid_freq - cfg.lowmid_freq.clamp(20.0, 20_000.0)).abs() <= 0.05 && (c.lowmid_gain_db - cfg.lowmid_gain_db.clamp(-18.0, 18.0)).abs() <= 0.05 && (c.lowmid_q - cfg.lowmid_q.clamp(0.15, 12.0)).abs() <= 0.05 && (c.presence_freq - cfg.presence_freq.clamp(20.0, 20_000.0)).abs() <= 0.05 && (c.presence_gain_db - cfg.presence_gain_db.clamp(-18.0, 18.0)).abs() <= 0.05 && (c.presence_q - cfg.presence_q.clamp(0.15, 12.0)).abs() <= 0.05 && (c.low_shelf_freq - cfg.low_shelf_freq.clamp(20.0, 20_000.0)).abs() <= 0.05 && (c.low_shelf_s - cfg.low_shelf_s.clamp(0.1, 1.0)).abs() <= 0.05 && (c.high_shelf_freq - cfg.high_shelf_freq.clamp(20.0, 20_000.0)).abs() <= 0.05 && (c.high_shelf_s - cfg.high_shelf_s.clamp(0.1, 1.0)).abs() <= 0.05
+            (c.monitor_gain_db - cfg.monitor_gain_db.clamp(-30.0, 12.0)).abs() <= 0.05 && c.voice_muted == cfg.voice_muted && c.pad_muted == cfg.pad_muted && c.lowmid_enabled == cfg.lowmid_enabled && c.presence_enabled == cfg.presence_enabled && (c.lowmid_freq - cfg.lowmid_freq.clamp(20.0, 20_000.0)).abs() <= 0.05 && (c.lowmid_gain_db - cfg.lowmid_gain_db.clamp(-18.0, 18.0)).abs() <= 0.05 && (c.lowmid_q - cfg.lowmid_q.clamp(0.15, 12.0)).abs() <= 0.05 && (c.presence_freq - cfg.presence_freq.clamp(20.0, 20_000.0)).abs() <= 0.05 && (c.presence_gain_db - cfg.presence_gain_db.clamp(-18.0, 18.0)).abs() <= 0.05 && (c.presence_q - cfg.presence_q.clamp(0.15, 12.0)).abs() <= 0.05 && (c.low_shelf_freq - cfg.low_shelf_freq.clamp(20.0, 20_000.0)).abs() <= 0.05 && (c.low_shelf_s - cfg.low_shelf_s.clamp(0.1, 1.0)).abs() <= 0.05 && (c.high_shelf_freq - cfg.high_shelf_freq.clamp(20.0, 20_000.0)).abs() <= 0.05 && (c.high_shelf_s - cfg.high_shelf_s.clamp(0.1, 1.0)).abs() <= 0.05
     }
 
     fn active_preset_name(&self) -> Option<String> {
@@ -2432,6 +2432,35 @@ impl VoiceApp {
         }
         ui.add_space(6.0);
         {
+            let (mrect, _mresp) = ui.allocate_exact_size(egui::vec2(rect.width(), 26.0), egui::Sense::hover());
+            let mut mchild = ui.new_child(egui::UiBuilder::new().max_rect(mrect).layout(egui::Layout::left_to_right(egui::Align::Center)));
+            mchild.spacing_mut().item_spacing = egui::vec2(8.0, 0.0);
+            let bw = ((mrect.width() - 16.0) / 3.0).max(52.0);
+            if glass_btn(&mut mchild, "MIC", egui::vec2(bw, 24.0), if self.config.voice_muted { 2 } else { 0 }, true).clicked() {
+                self.config.voice_muted = !self.config.voice_muted;
+                self.touch();
+            }
+            if glass_btn(&mut mchild, "PAD", egui::vec2(bw, 24.0), if self.config.pad_muted { 2 } else { 0 }, true).clicked() {
+                self.config.pad_muted = !self.config.pad_muted;
+                if self.config.pad_muted {
+                    self.soundpad.stop_all();
+                }
+                self.touch();
+            }
+            if glass_btn(&mut mchild, "■ ALL", egui::vec2(bw, 24.0), if self.config.voice_muted && self.config.pad_muted { 2 } else { 0 }, true).clicked() {
+                if self.config.voice_muted && self.config.pad_muted {
+                    self.config.voice_muted = false;
+                    self.config.pad_muted = false;
+                } else {
+                    self.config.voice_muted = true;
+                    self.config.pad_muted = true;
+                    self.soundpad.stop_all();
+                }
+                self.touch();
+            }
+        }
+        ui.add_space(6.0);
+        {
             let mut autostart = self.autostart_tray;
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(8.0, 0.0);
@@ -2577,6 +2606,11 @@ impl VoiceApp {
                     painter.with_clip_rect(mrect2).text(mrect2.left_center(), egui::Align2::LEFT_CENTER, format!("{} · {:+.0} dB", mode_text, snap.gain_db), egui::FontId::monospace(9.5), C_MUTED);
                 }
             }
+            if snap.choke_group > 0 {
+                let gbadge = egui::Rect::from_min_size(egui::pos2(trect.right() - 34.0, trect.top() + 6.0), egui::vec2(28.0, 14.0));
+                painter.rect_filled(gbadge, 7.0, rgba(56, 189, 248, 46));
+                painter.with_clip_rect(gbadge).text(gbadge.center(), egui::Align2::CENTER_CENTER, format!("G{}", snap.choke_group), egui::FontId::monospace(9.0), C_TEXT);
+            }
             let hk_opt = control.pad_hotkey(HotkeyTarget::Pad(idx));
             if let Some(hk) = &hk_opt {
                 let bw2 = ((hk.chars().count() as f32) * 6.0 + 14.0).clamp(26.0, 110.0);
@@ -2631,6 +2665,7 @@ impl VoiceApp {
             let mut set_icon: Option<String> = None;
             let mut set_gain: Option<f32> = None;
             let mut set_mode: Option<PlayMode> = None;
+            let mut set_choke: Option<u8> = None;
             let mut set_color: Option<[u8; 3]> = None;
             let mut capture_req = false;
             let mut clear_hk_req = false;
@@ -2641,7 +2676,7 @@ impl VoiceApp {
             let mut reset_req = false;
             let win_rect = ui.max_rect();
             let mx = self.sp_ctx_pos.x.min(win_rect.right() - 256.0).max(8.0);
-            let my = self.sp_ctx_pos.y.min(win_rect.bottom() - 330.0).max(44.0);
+            let my = self.sp_ctx_pos.y.min(win_rect.bottom() - 384.0).max(44.0);
             egui::Area::new(egui::Id::NULL.with("pad_ctx"))
                 .order(egui::Order::Foreground)
                 .fixed_pos(egui::pos2(mx, my))
@@ -2683,6 +2718,19 @@ impl VoiceApp {
                                 }
                                 if glass_btn(ui, "Overlay", egui::vec2(102.0, 26.0), if snap.mode == PlayMode::Overlay { 1 } else { 0 }, true).clicked() {
                                     set_mode = Some(PlayMode::Overlay);
+                                }
+                            });
+                            ui.add_space(6.0);
+                            ui.label(egui::RichText::new(format!("Группа: {}", if snap.choke_group == 0 { String::from("Нет") } else { snap.choke_group.to_string() })).size(10.5).color(C_MUTED));
+                            ui.add_space(4.0);
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing = egui::vec2(6.0, 0.0);
+                                for g in [0u8, 1, 2, 3, 4] {
+                                    let label = if g == 0 { String::from("Нет") } else { g.to_string() };
+                                    let w = if g == 0 { 52.0 } else { 34.0 };
+                                    if glass_btn(ui, &label, egui::vec2(w, 24.0), if snap.choke_group == g { 1 } else { 0 }, true).clicked() {
+                                        set_choke = Some(g);
+                                    }
                                 }
                             });
                             ui.add_space(8.0);
@@ -2759,6 +2807,11 @@ impl VoiceApp {
             }
             if let Some(m) = set_mode {
                 if let Err(e) = control.set_pad_mode(pad_idx, m) {
+                    self.sp_message = e;
+                }
+            }
+            if let Some(g) = set_choke {
+                if let Err(e) = control.set_pad_choke_group(pad_idx, g) {
                     self.sp_message = e;
                 }
             }

@@ -60,6 +60,8 @@ pub struct PadConfig {
     pub mode: PlayMode,
     #[serde(default)]
     pub hotkey: Option<String>,
+    #[serde(default)]
+    pub choke_group: u8,
 }
 
 pub fn default_pad(index: usize) -> PadConfig {
@@ -71,6 +73,7 @@ pub fn default_pad(index: usize) -> PadConfig {
         icon: String::new(),
         mode: PlayMode::Restart,
         hotkey: None,
+        choke_group: 0,
     }
 }
 
@@ -178,6 +181,9 @@ impl PadConfig {
         };
         self.gain_db = clamp_gain_db(self.gain_db);
         self.icon = truncate_chars(self.icon.trim(), 4);
+        if self.choke_group > 4 {
+            self.choke_group = 0;
+        }
         self.hotkey = self.hotkey.and_then(|h| normalize_hotkey_text(&h));
         self
     }
@@ -251,6 +257,7 @@ pub struct PadSnapshot {
     pub icon: String,
     pub mode: PlayMode,
     pub hotkey: Option<String>,
+    pub choke_group: u8,
     pub status: PadStatus,
     pub clip_seconds: Option<f32>,
     pub active_voices: u32,
@@ -289,7 +296,7 @@ impl HotkeyTarget {
 pub enum RtCommand {
     LoadClip { pad: usize, clip: Arc<Vec<f32>> },
     UnloadClip { pad: usize },
-    Play { pad: usize, mode: PlayMode, pad_gen: u64, stop_gen: u64 },
+    Play { pad: usize, mode: PlayMode, choke_group: u8, pad_gen: u64, stop_gen: u64 },
     StopPad { pad: usize, pad_gen: u64 },
     StopAll { stop_gen: u64 },
     PreviewClip { clip: Arc<Vec<f32>> },
@@ -308,11 +315,13 @@ struct DecodeJob {
     pad: usize,
     generation: u64,
     path: PathBuf,
+    assign_choke: bool,
 }
 
 struct DecodeResult {
     pad: usize,
     generation: u64,
+    assign_choke: bool,
     result: Result<DecodedClip, String>,
 }
 
@@ -854,7 +863,7 @@ fn run_decode_worker(job_rx: mpsc::Receiver<DecodeJob>, res_tx: mpsc::SyncSender
         if shutdown.load(Ordering::Relaxed) {
             break;
         }
-        if res_tx.send(DecodeResult { pad: job.pad, generation: job.generation, result }).is_err() {
+        if res_tx.send(DecodeResult { pad: job.pad, generation: job.generation, assign_choke: job.assign_choke, result }).is_err() {
             break;
         }
         if let Some(ctx) = &ctx {
@@ -1184,6 +1193,7 @@ impl PadControl {
                 icon: String::new(),
                 mode: PlayMode::Restart,
                 hotkey: None,
+                choke_group: 0,
                 status: PadStatus::Empty,
                 clip_seconds: None,
                 active_voices: 0,
@@ -1204,6 +1214,7 @@ impl PadControl {
             icon: cfg.icon.clone(),
             mode: cfg.mode,
             hotkey: cfg.hotkey.clone(),
+            choke_group: cfg.choke_group,
             status: inner.status[pad].clone(),
             clip_seconds: inner.clip_seconds[pad],
             active_voices: active,
@@ -1253,6 +1264,14 @@ impl PadControl {
     pub fn set_pad_mode(&self, pad: usize, mode: PlayMode) -> Result<(), String> {
         check_pad(pad)?;
         self.inner.lock().unwrap().config.pads[pad].mode = mode;
+        self.request_save(true);
+        Ok(())
+    }
+
+    pub fn set_pad_choke_group(&self, pad: usize, group: u8) -> Result<(), String> {
+        check_pad(pad)?;
+        let group = if group > 4 { 0 } else { group };
+        self.inner.lock().unwrap().config.pads[pad].choke_group = group;
         self.request_save(true);
         Ok(())
     }
@@ -1365,9 +1384,13 @@ impl PadControl {
     }
 
     fn enqueue_decode(&self, pad: usize, generation: u64, path: &Path) -> Result<(), String> {
+        self.enqueue_decode_flag(pad, generation, path, false)
+    }
+
+    fn enqueue_decode_flag(&self, pad: usize, generation: u64, path: &Path, assign_choke: bool) -> Result<(), String> {
         self.ensure_worker();
         let tx = self.decode_tx.lock().unwrap().clone().ok_or_else(|| String::from("Очередь декодирования недоступна"))?;
-        tx.try_send(DecodeJob { pad, generation, path: path.to_path_buf() }).map_err(|e| match e {
+        tx.try_send(DecodeJob { pad, generation, path: path.to_path_buf(), assign_choke }).map_err(|e| match e {
             mpsc::TrySendError::Full(_) => String::from("Очередь декодирования полна"),
             mpsc::TrySendError::Disconnected(_) => String::from("Фоновый декодер недоступен"),
         })
@@ -1434,7 +1457,7 @@ impl PadControl {
                 self.delete_managed_if_unused(old);
             }
         }
-        match self.enqueue_decode(pad, generation, &managed) {
+        match self.enqueue_decode_flag(pad, generation, &managed, true) {
             Ok(()) => Ok(()),
             Err(msg) => {
                 self.set_pad_error(pad, msg.clone());
@@ -1468,6 +1491,7 @@ impl PadControl {
             cfg.gain_db = 0.0;
             cfg.icon.clear();
             cfg.mode = PlayMode::Restart;
+            cfg.choke_group = if seconds >= 2.0 { 1 } else { 0 };
             cfg.color = PALETTE[pad % PALETTE.len()];
             inner.clips[pad] = Some(samples.clone());
             inner.clip_seconds[pad] = Some(seconds);
@@ -1556,9 +1580,9 @@ impl PadControl {
 
     pub fn play(&self, pad: usize) -> Result<(), String> {
         check_pad(pad)?;
-        let (mode, ready) = {
+        let (mode, choke_group, ready) = {
             let inner = self.inner.lock().unwrap();
-            (inner.config.pads[pad].mode, inner.clips[pad].is_some())
+            (inner.config.pads[pad].mode, inner.config.pads[pad].choke_group, inner.clips[pad].is_some())
         };
         if !ready {
             let msg = format!("Пэд {} не загружен", pad + 1);
@@ -1567,7 +1591,7 @@ impl PadControl {
         }
         let pad_gen = self.rt.pad_gen[pad].load(Ordering::Relaxed);
         let stop_gen = self.rt.stop_gen.load(Ordering::Relaxed);
-        self.enqueue_rt(RtCommand::Play { pad, mode, pad_gen, stop_gen });
+        self.enqueue_rt(RtCommand::Play { pad, mode, choke_group, pad_gen, stop_gen });
         Ok(())
     }
 
@@ -1690,6 +1714,12 @@ impl PadControl {
                         inner.clip_seconds[res.pad] = Some(seconds);
                         inner.clip_source[res.pad] = Some(source);
                         inner.status[res.pad] = PadStatus::Ready;
+                        if res.assign_choke {
+                            inner.config.pads[res.pad].choke_group = if seconds >= 2.0 { 1 } else { 0 };
+                        }
+                    }
+                    if res.assign_choke {
+                        self.request_save(true);
                     }
                     self.enqueue_rt(RtCommand::LoadClip { pad: res.pad, clip: samples });
                     if let Some(w) = warning {
@@ -1736,12 +1766,14 @@ struct Voice {
     tick: u64,
     pad_gen: u64,
     stop_gen: u64,
+    choke_group: u8,
+    fade_out: u32,
     finished: bool,
 }
 
 impl Voice {
     fn empty() -> Self {
-        Self { clip: None, pos: 0, pad: 0, tick: 0, pad_gen: 0, stop_gen: 0, finished: false }
+        Self { clip: None, pos: 0, pad: 0, tick: 0, pad_gen: 0, stop_gen: 0, choke_group: 0, fade_out: 0, finished: false }
     }
 }
 
@@ -1897,7 +1929,7 @@ impl PadRenderer {
         match cmd {
             RtCommand::LoadClip { pad, clip } => self.try_handle_load(pad, clip),
             RtCommand::UnloadClip { pad } => self.try_handle_unload(pad),
-            RtCommand::Play { pad, mode, pad_gen, stop_gen } => {
+            RtCommand::Play { pad, mode, choke_group, pad_gen, stop_gen } => {
                 if stop_gen != self.rt.stop_generation() {
                     return Ok(());
                 }
@@ -1908,9 +1940,9 @@ impl PadRenderer {
                     return Ok(());
                 }
                 if self.pending[pad].is_some() {
-                    return Err(RtCommand::Play { pad, mode, pad_gen, stop_gen });
+                    return Err(RtCommand::Play { pad, mode, choke_group, pad_gen, stop_gen });
                 }
-                self.spawn_voice(pad, mode, pad_gen, stop_gen);
+                self.spawn_voice(pad, mode, choke_group, pad_gen, stop_gen);
                 Ok(())
             }
             RtCommand::StopPad { pad, pad_gen } => {
@@ -1943,6 +1975,8 @@ impl PadRenderer {
                     tick: self.tick,
                     pad_gen: self.rt.pad_generation(pad),
                     stop_gen: self.rt.stop_generation(),
+                    choke_group: 0,
+                    fade_out: 0,
                     finished: false,
                 };
                 Ok(())
@@ -1996,7 +2030,7 @@ impl PadRenderer {
         }
     }
 
-    fn spawn_voice(&mut self, pad: usize, mode: PlayMode, pad_gen: u64, stop_gen: u64) {
+    fn spawn_voice(&mut self, pad: usize, mode: PlayMode, choke_group: u8, pad_gen: u64, stop_gen: u64) {
         if pad >= PAD_COUNT {
             return;
         }
@@ -2008,6 +2042,13 @@ impl PadRenderer {
         }
         if mode == PlayMode::Restart {
             self.kill_pad_voices(pad);
+        }
+        if choke_group > 0 {
+            for voice in self.voices.iter_mut() {
+                if voice.clip.is_some() && voice.pad != pad && voice.choke_group == choke_group && !voice.finished {
+                    voice.fade_out = 480;
+                }
+            }
         }
         let mut selected: Option<usize> = None;
         for (i, voice) in self.voices.iter().enumerate() {
@@ -2046,6 +2087,8 @@ impl PadRenderer {
             tick: self.tick,
             pad_gen,
             stop_gen,
+            choke_group,
+            fade_out: 0,
             finished: false,
         };
     }
@@ -2145,13 +2188,21 @@ impl PadRenderer {
             let gain = gains[voice.pad];
             let start = voice.pos.min(clip.len());
             let n = out.len().min(clip.len() - start);
+            let fading = voice.fade_out > 0;
             if n > 0 && gain != 0.0 {
                 for i in 0..n {
-                    out[i] += clip[start + i] * gain;
+                    let mut factor = 1.0f32;
+                    if voice.fade_out > 0 {
+                        factor = voice.fade_out as f32 / 480.0;
+                        voice.fade_out -= 1;
+                    }
+                    out[i] += clip[start + i] * gain * factor;
                 }
+            } else if fading {
+                voice.fade_out = voice.fade_out.saturating_sub(n as u32);
             }
             voice.pos = start + n;
-            if voice.pos >= clip.len() {
+            if voice.pos >= clip.len() || (fading && voice.fade_out == 0) {
                 voice.finished = true;
             }
         }
@@ -2271,6 +2322,31 @@ mod tests {
         renderer.render_block(&mut out);
         assert!((out[10] - samples[10]).abs() < 1.0e-6);
         assert_eq!(control.total_active_voices(), 1);
+    }
+
+    #[test]
+    fn choke_group_fades_other_pad_over_one_block() {
+        let (control, mut renderer, _path) = test_control("choke");
+        push_load(&control, 0, vec![0.5f32; 4800]);
+        push_load(&control, 1, vec![0.25f32; 4800]);
+        let mut out = [0.0f32; 480];
+        renderer.render_block(&mut out);
+        control.set_pad_choke_group(0, 1).unwrap();
+        control.set_pad_choke_group(1, 1).unwrap();
+        control.set_pad_choke_group(2, 9).unwrap();
+        assert_eq!(control.pad_snapshot(2).choke_group, 0);
+        assert_eq!(control.pad_snapshot(0).choke_group, 1);
+        let _ = control.play(0);
+        renderer.render_block(&mut out);
+        assert!((out[0] - 0.5).abs() < 1.0e-6);
+        let _ = control.play(1);
+        renderer.render_block(&mut out);
+        assert!((out[0] - 0.75).abs() < 1.0e-6);
+        assert!((out[240] - 0.5).abs() < 1.0e-6);
+        assert!((out[479] - 0.2510417).abs() < 1.0e-5);
+        renderer.render_block(&mut out);
+        assert_eq!(control.pad_snapshot(0).active_voices, 0);
+        assert!((out[0] - 0.25).abs() < 1.0e-6);
     }
 
     #[test]
@@ -2410,7 +2486,7 @@ mod tests {
         });
         let missing = temp_dir().join("missing-worker.wav");
         for _ in 0..4 {
-            job_tx.send(DecodeJob { pad: 0, generation: 0, path: missing.clone() }).unwrap();
+            job_tx.send(DecodeJob { pad: 0, generation: 0, path: missing.clone(), assign_choke: false }).unwrap();
         }
         std::thread::sleep(std::time::Duration::from_millis(300));
         shutdown.store(true, Ordering::Relaxed);

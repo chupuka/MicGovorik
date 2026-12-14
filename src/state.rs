@@ -328,6 +328,8 @@ pub struct Config {
     #[serde(default)]
     pub voice_muted: bool,
     #[serde(default)]
+    pub pad_muted: bool,
+    #[serde(default)]
     pub mic_profile: MicProfile,
     #[serde(default)]
     pub window_pos: Option<[f32; 2]>,
@@ -415,6 +417,7 @@ impl Default for Config {
             output_gain_db: 0.0,
             monitor_gain_db: 0.0,
             voice_muted: false,
+            pad_muted: false,
             mic_profile: MicProfile::default(),
             window_pos: None,
             rack_open: false,
@@ -699,12 +702,13 @@ macro_rules! dsp_shared {
 dsp_shared! {
     bools: [bypass, noise_enabled, hp_enabled, low_shelf_enabled, mid_enabled, high_shelf_enabled, gate_enabled, comp_enabled, agc_enabled, pitch_enabled, saturation_enabled, radio_enabled, radio_noise, radio_roger, reverb_enabled, lowmid_enabled, presence_enabled],
     floats: [input_gain_db, noise_mix, hp_freq, low_shelf_gain_db, low_shelf_freq, low_shelf_s, mid_freq, mid_gain_db, mid_q, high_shelf_gain_db, high_shelf_freq, high_shelf_s, gate_threshold_db, gate_attack_ms, gate_release_ms, comp_threshold_db, comp_ratio, comp_attack_ms, comp_release_ms, comp_makeup_db, agc_target_db, pitch_semitones, pitch_mix, saturation_drive, saturation_mix, radio_drive, radio_mix, reverb_room_size, reverb_damping, reverb_mix, lowmid_freq, lowmid_gain_db, lowmid_q, presence_freq, presence_gain_db, presence_q],
-    extra_bools: [monitor_enabled, voice_muted],
+    extra_bools: [monitor_enabled, voice_muted, pad_muted],
     extra_floats: [output_gain_db, monitor_gain_db]
 }
 
 impl SharedParams {
     pub fn voice_muted(&self) -> bool { self.voice_muted.load(Ordering::Relaxed) }
+    pub fn pad_muted(&self) -> bool { self.pad_muted.load(Ordering::Relaxed) }
     pub fn output_gain_db(&self) -> f32 { load_f32(&self.output_gain_db) }
     pub fn monitor_gain_db(&self) -> f32 { load_f32(&self.monitor_gain_db) }
 }

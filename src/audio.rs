@@ -637,6 +637,331 @@ fn build_output_by_fmt(dev: &cpal::Device, cfg: StreamConfig, fmt: SampleFormat,
     }
 }
 
+mod ks {
+    use super::{ceiling_sample, OutputResampler, DEVICE_CEILING_DB};
+    use crate::state::db_to_linear;
+    use ringbuf::HeapCons;
+    use std::ffi::c_void;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc::{channel, Sender};
+    use std::sync::Arc;
+    use std::thread::JoinHandle;
+    use std::time::{Duration, Instant};
+    use windows::Win32::Devices::DeviceAndDriverInstallation::{
+        SetupDiDestroyDeviceInfoList, SetupDiEnumDeviceInterfaces, SetupDiGetClassDevsW, SetupDiGetDeviceInterfaceDetailW, SetupDiGetDeviceRegistryPropertyW,
+        DIGCF_DEVICEINTERFACE, DIGCF_PRESENT, SP_DEVINFO_DATA, SP_DEVICE_INTERFACE_DATA, SP_DEVICE_INTERFACE_DETAIL_DATA_W, SPDRP_FRIENDLYNAME,
+    };
+    use windows::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows::Win32::Media::KernelStreaming::{IOCTL_KS_PROPERTY, IOCTL_KS_WRITE_STREAM, KSCATEGORY_RENDER, KSPIN_CONNECT, KSSTREAM_HEADER, KsCreatePin2};
+    use windows::Win32::Storage::FileSystem::{CreateFileW, FILE_CREATION_DISPOSITION, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_MODE};
+    use windows::Win32::System::IO::DeviceIoControl;
+    use windows::Win32::System::Threading::{AvSetMmThreadCharacteristicsW, GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_TIME_CRITICAL};
+
+    const GENERIC_READ: u32 = 0x8000_0000;
+    const GENERIC_WRITE: u32 = 0x4000_0000;
+    const PIN_SET_GUID: (u32, u16, u16, [u8; 8]) = (0x8C134960, 0x51AD, 0x11CF, [0x87, 0x8A, 0x94, 0xF8, 0x01, 0xC1, 0x00, 0x00]);
+    const CONN_SET_GUID: (u32, u16, u16, [u8; 8]) = (0x1D58C920, 0xAC9B, 0x11CF, [0xA5, 0xD6, 0x28, 0xDB, 0x04, 0xC1, 0x00, 0x00]);
+
+    fn put_u16(v: &mut [u8], off: usize, x: u16) {
+        v[off..off + 2].copy_from_slice(&x.to_le_bytes());
+    }
+
+    fn put_u32(v: &mut [u8], off: usize, x: u32) {
+        v[off..off + 4].copy_from_slice(&x.to_le_bytes());
+    }
+
+    fn put_guid(v: &mut [u8], off: usize, g: (u32, u16, u16, [u8; 8])) {
+        v[off..off + 4].copy_from_slice(&g.0.to_le_bytes());
+        v[off + 4..off + 6].copy_from_slice(&g.1.to_le_bytes());
+        v[off + 6..off + 8].copy_from_slice(&g.2.to_le_bytes());
+        v[off + 8..off + 16].copy_from_slice(&g.3);
+    }
+
+    fn ks_get_u32(handle: HANDLE, set: (u32, u16, u16, [u8; 8]), id: u32, pin: Option<u32>) -> Option<u32> {
+        let mut input = vec![0u8; 32];
+        put_guid(&mut input, 0, set);
+        put_u32(&mut input, 16, id);
+        put_u32(&mut input, 20, 1);
+        if let Some(p) = pin {
+            put_u32(&mut input, 24, p);
+        }
+        let mut out = [0u8; 4];
+        let mut ret: u32 = 0;
+        let res = unsafe {
+            DeviceIoControl(
+                handle,
+                IOCTL_KS_PROPERTY,
+                Some(input.as_ptr() as *const c_void),
+                input.len() as u32,
+                Some(out.as_mut_ptr() as *mut c_void),
+                out.len() as u32,
+                Some(&mut ret),
+                None,
+            )
+        };
+        match res {
+            Ok(()) if ret >= 4 => Some(u32::from_le_bytes(out)),
+            _ => None,
+        }
+    }
+
+    fn ks_set_state(handle: HANDLE, state: u32) -> bool {
+        let mut input = vec![0u8; 28];
+        put_guid(&mut input, 0, CONN_SET_GUID);
+        put_u32(&mut input, 16, 0);
+        put_u32(&mut input, 20, 2);
+        put_u32(&mut input, 24, state);
+        let mut out = [0u8; 4];
+        let mut ret: u32 = 0;
+        unsafe {
+            DeviceIoControl(
+                handle,
+                IOCTL_KS_PROPERTY,
+                Some(input.as_ptr() as *const c_void),
+                input.len() as u32,
+                Some(out.as_mut_ptr() as *mut c_void),
+                out.len() as u32,
+                Some(&mut ret),
+                None,
+            )
+        }
+        .is_ok()
+    }
+
+    fn find_pin(filter: HANDLE) -> Option<u32> {
+        let mut count = ks_get_u32(filter, PIN_SET_GUID, 2, Some(u32::MAX)).unwrap_or(0);
+        if count == 0 || count > 64 {
+            count = 16;
+        }
+        for pin_id in 0..count {
+            let flow = match ks_get_u32(filter, PIN_SET_GUID, 2, Some(pin_id)) {
+                Some(v) => v,
+                None => continue,
+            };
+            if flow != 1 {
+                continue;
+            }
+            let comm = match ks_get_u32(filter, PIN_SET_GUID, 7, Some(pin_id)) {
+                Some(v) => v,
+                None => continue,
+            };
+            if comm == 1 {
+                return Some(pin_id);
+            }
+        }
+        None
+    }
+
+    fn friendly_matches(text: &str) -> bool {
+        let low = text.to_ascii_lowercase();
+        low.contains("cable") || low.contains("virtual cable") || low.contains("vb-audio") || low.contains("vb audio") || low.contains("vbcable")
+    }
+
+    fn thread_main(mut cons: HeapCons<f32>, err_flag: Arc<AtomicBool>, stop: Arc<AtomicBool>, tx: Sender<Result<(u32, String), String>>) {
+        let mut task_index: u32 = 0;
+        let mm_ok = unsafe { AvSetMmThreadCharacteristicsW(windows::core::w!("Pro Audio"), &mut task_index) }.is_ok();
+        if !mm_ok {
+            let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL) };
+        }
+        macro_rules! fail {
+            ($msg:expr) => {{
+                let _ = tx.send(Err($msg));
+                return;
+            }};
+        }
+        let devs = match unsafe { SetupDiGetClassDevsW(Some(&KSCATEGORY_RENDER), None, None, DIGCF_PRESENT | DIGCF_DEVICEINTERFACE) } {
+            Ok(d) => d,
+            Err(e) => fail!(format!("SetupDiGetClassDevsW KSCATEGORY_RENDER: {e}")),
+        };
+        let mut chosen_filter: Option<HANDLE> = None;
+        let mut chosen_pin: Option<u32> = None;
+        for i in 0..32u32 {
+            if stop.load(Ordering::Relaxed) {
+                let _ = unsafe { SetupDiDestroyDeviceInfoList(devs) };
+                fail!(String::from("запуск WDM-KS остановлен"));
+            }
+            let mut iface: SP_DEVICE_INTERFACE_DATA = unsafe { std::mem::zeroed() };
+            iface.cbSize = std::mem::size_of::<SP_DEVICE_INTERFACE_DATA>() as u32;
+            if unsafe { SetupDiEnumDeviceInterfaces(devs, None, &KSCATEGORY_RENDER, i, &mut iface) }.is_err() {
+                break;
+            }
+            let mut devinfo: SP_DEVINFO_DATA = unsafe { std::mem::zeroed() };
+            devinfo.cbSize = std::mem::size_of::<SP_DEVINFO_DATA>() as u32;
+            let mut required: u32 = 0;
+            let _ = unsafe { SetupDiGetDeviceInterfaceDetailW(devs, &iface, None, 0, Some(&mut required), Some(&mut devinfo)) };
+            if required == 0 {
+                continue;
+            }
+            let mut buf = vec![0u8; required as usize];
+            let detail_ptr = buf.as_mut_ptr() as *mut SP_DEVICE_INTERFACE_DETAIL_DATA_W;
+            unsafe { (*detail_ptr).cbSize = std::mem::size_of::<SP_DEVICE_INTERFACE_DETAIL_DATA_W>() as u32; }
+            if unsafe { SetupDiGetDeviceInterfaceDetailW(devs, &iface, Some(detail_ptr), required, Some(&mut required), Some(&mut devinfo)) }.is_err() {
+                continue;
+            }
+            let path = {
+                let units = unsafe { std::slice::from_raw_parts(buf.as_ptr().add(4) as *const u16, ((required as usize).saturating_sub(4)) / 2) };
+                let end = units.iter().position(|&c| c == 0).unwrap_or(units.len());
+                String::from_utf16_lossy(&units[..end])
+            };
+            let mut name_buf = vec![0u8; 1024];
+            let friendly = match unsafe { SetupDiGetDeviceRegistryPropertyW(devs, &devinfo, SPDRP_FRIENDLYNAME, None, Some(&mut name_buf), None) } {
+                Ok(()) => {
+                    let units: Vec<u16> = name_buf.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+                    let end = units.iter().position(|&c| c == 0).unwrap_or(units.len());
+                    String::from_utf16_lossy(&units[..end])
+                }
+                Err(_) => String::new(),
+            };
+            if path.is_empty() || (!friendly_matches(&path) && !friendly_matches(&friendly)) {
+                continue;
+            }
+            let wide: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
+            let opened = unsafe {
+                CreateFileW(
+                    windows::core::PCWSTR(wide.as_ptr()),
+                    GENERIC_READ | GENERIC_WRITE,
+                    FILE_SHARE_MODE(1 | 2),
+                    None,
+                    FILE_CREATION_DISPOSITION(3),
+                    FILE_FLAGS_AND_ATTRIBUTES(0x80),
+                    None,
+                )
+            };
+            let handle = match opened {
+                Ok(h) => h,
+                Err(_) => continue,
+            };
+            match find_pin(handle) {
+                Some(pin) => {
+                    chosen_filter = Some(handle);
+                    chosen_pin = Some(pin);
+                    break;
+                }
+                None => {
+                    let _ = unsafe { CloseHandle(handle) };
+                }
+            }
+        }
+        let _ = unsafe { SetupDiDestroyDeviceInfoList(devs) };
+        let filter = match chosen_filter {
+            Some(h) => h,
+            None => fail!(String::from("KS render-пин VB-CABLE не найден (SetupDi/KSPROPERTY_PIN)")),
+        };
+        let pin_id = chosen_pin.unwrap_or(0);
+        let mut connect = vec![0u8; 256];
+        put_guid(&mut connect, 0, (0x1A8766A0, 0x62CE, 0x11CF, [0xA5, 0xD6, 0x28, 0xDB, 0x04, 0xC1, 0x00, 0x00]));
+        put_u32(&mut connect, 48, pin_id);
+        put_u32(&mut connect, 64, 0x8000_0000);
+        put_guid(&mut connect, 72, (0x73647561, 0x0000, 0x0010, [0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71]));
+        put_guid(&mut connect, 88, (0x00000001, 0x0000, 0x0010, [0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71]));
+        put_guid(&mut connect, 104, (0x05589F81, 0xC356, 0x11CE, [0xBF, 0x01, 0x00, 0xAA, 0x00, 0x55, 0x59, 0x5A]));
+        put_u32(&mut connect, 124, 4);
+        put_u16(&mut connect, 132, 1);
+        put_u16(&mut connect, 134, 2);
+        put_u32(&mut connect, 136, 48000);
+        put_u32(&mut connect, 140, 192000);
+        put_u16(&mut connect, 144, 4);
+        put_u16(&mut connect, 146, 16);
+        put_u16(&mut connect, 148, 0);
+        let pin_handle = match unsafe { KsCreatePin2(filter, connect.as_ptr() as *const KSPIN_CONNECT, GENERIC_READ | GENERIC_WRITE) } {
+            Ok(h) => h,
+            Err(e) => {
+                let _ = unsafe { CloseHandle(filter) };
+                fail!(format!("KsCreatePin2 VB-CABLE pin {pin_id}: {e}"));
+            }
+        };
+        let _ = unsafe { CloseHandle(filter) };
+        if !ks_set_state(pin_handle, 3) {
+            let _ = unsafe { CloseHandle(pin_handle) };
+            fail!(String::from("KSPROPERTY_CONNECTION_STATE RUN не принят"));
+        }
+        let state_opt = OutputResampler::new(48000);
+        let mut state = match state_opt {
+            Some(s) => s,
+            None => {
+                let _ = ks_set_state(pin_handle, 0);
+                let _ = unsafe { CloseHandle(pin_handle) };
+                fail!(String::from("не удалось создать ресемплер WDM-KS выхода"));
+            }
+        };
+        let _ = tx.send(Ok((48000, String::from("48000 Гц · pcm16 · 2 кан."))));
+        let ceiling = db_to_linear(DEVICE_CEILING_DB);
+        let drift_off = Arc::new(AtomicBool::new(false));
+        let mut tmp: Vec<f32> = vec![0.0; 480];
+        let mut pcm: Vec<u8> = vec![0u8; 480 * 2 * 2];
+        let mut header: KSSTREAM_HEADER = unsafe { std::mem::zeroed() };
+        let mut next_tick = Instant::now() + Duration::from_millis(10);
+        loop {
+            if stop.load(Ordering::Relaxed) {
+                break;
+            }
+            state.fill(&mut cons, &mut tmp, &drift_off, &err_flag);
+            for f in 0..480 {
+                let v = ceiling_sample(tmp[f], ceiling);
+                let s = (v * 32767.0) as i16;
+                for c in 0..2 {
+                    let base = (f * 2 + c) * 2;
+                    pcm[base..base + 2].copy_from_slice(&s.to_le_bytes());
+                }
+            }
+            header.Size = std::mem::size_of::<KSSTREAM_HEADER>() as u32;
+            header.TypeSpecificFlags = 0;
+            header.Duration = 0;
+            header.FrameExtent = pcm.len() as u32;
+            header.DataUsed = pcm.len() as u32;
+            header.Data = pcm.as_mut_ptr() as *mut c_void;
+            header.OptionsFlags = 0;
+            let mut ret: u32 = 0;
+            let res = unsafe {
+                DeviceIoControl(
+                    pin_handle,
+                    IOCTL_KS_WRITE_STREAM,
+                    Some(&header as *const KSSTREAM_HEADER as *const c_void),
+                    std::mem::size_of::<KSSTREAM_HEADER>() as u32,
+                    None,
+                    0,
+                    Some(&mut ret),
+                    None,
+                )
+            };
+            if res.is_err() {
+                err_flag.store(true, Ordering::Relaxed);
+                break;
+            }
+            let now = Instant::now();
+            if now < next_tick {
+                std::thread::sleep(next_tick - now);
+                next_tick += Duration::from_millis(10);
+            } else {
+                next_tick = now + Duration::from_millis(10);
+            }
+        }
+        let _ = ks_set_state(pin_handle, 0);
+        let _ = unsafe { CloseHandle(pin_handle) };
+    }
+
+    pub fn try_start(cons: HeapCons<f32>, err_flag: Arc<AtomicBool>, stop: Arc<AtomicBool>) -> Result<(JoinHandle<()>, u32, String), String> {
+        let (tx, rx) = channel::<Result<(u32, String), String>>();
+        let err_thread = err_flag.clone();
+        let stop_thread = stop.clone();
+        let handle = std::thread::spawn(move || {
+            thread_main(cons, err_thread, stop_thread, tx);
+        });
+        match rx.recv_timeout(Duration::from_secs(5)) {
+            Ok(Ok((rate, label))) => Ok((handle, rate, label)),
+            Ok(Err(msg)) => {
+                let _ = handle.join();
+                Err(msg)
+            }
+            Err(_) => {
+                stop.store(true, Ordering::Relaxed);
+                let _ = handle.join();
+                Err(String::from("таймаут запуска WDM-KS"))
+            }
+        }
+    }
+}
+
 mod exclusive {
     use super::{ceiling_sample, OutputResampler, DEVICE_CEILING_DB};
     use crate::state::db_to_linear;
@@ -1255,6 +1580,9 @@ fn dsp_loop(mut cons_in: HeapCons<f32>, mut prod_out: HeapProd<f32>, prod_mon_sl
         if shared.voice_muted() {
             voice_out.fill(0.0);
         }
+        if shared.pad_muted() {
+            pad_bus.fill(0.0);
+        }
         let voice_monitor = shared.monitor_enabled.load(Ordering::Relaxed);
         let pad_monitor = pad_rt.as_ref().map(|c| c.pad_monitor()).unwrap_or(false);
         mix_output_buses(&voice_out, &pad_bus, voice_monitor, pad_monitor, &mut main_mix, &mut monitor_mix);
@@ -1328,6 +1656,8 @@ pub struct AudioEngine {
     mon_blocked_same_ep: bool,
     excl_handle: Option<JoinHandle<()>>,
     excl_stop: Arc<AtomicBool>,
+    ks_handle: Option<JoinHandle<()>>,
+    ks_stop: Arc<AtomicBool>,
     pub main_output_mode: String,
     probe_prod: Option<HeapProd<f32>>,
     probe_cons: Option<HeapCons<f32>>,
@@ -1369,6 +1699,8 @@ impl AudioEngine {
             mon_blocked_same_ep: false,
             excl_handle: None,
             excl_stop: Arc::new(AtomicBool::new(false)),
+            ks_handle: None,
+            ks_stop: Arc::new(AtomicBool::new(false)),
             main_output_mode: String::from("—"),
             probe_prod: None,
             probe_cons: None,
@@ -1463,22 +1795,37 @@ impl AudioEngine {
                 let dev_name = dev.to_string();
                 let mut exclusive_done = false;
                 if is_vbcable_input_device(&dev_name) {
-                    let endpoint_id = dev.id().map(|d| d.id().to_string()).unwrap_or_default();
-                    let out_rb = HeapRb::<f32>::new(OUT_CAPACITY);
-                    let (prod_candidate, cons_candidate) = out_rb.split();
-                    match exclusive::try_start(&endpoint_id, &dev_name, cons_candidate, self.out_error.clone(), self.excl_stop.clone()) {
+                    let ks_rb = HeapRb::<f32>::new(OUT_CAPACITY);
+                    let (ks_prod, ks_cons) = ks_rb.split();
+                    match ks::try_start(ks_cons, self.out_error.clone(), self.ks_stop.clone()) {
                         Ok((handle, rate, label)) => {
-                            prod_out = Some(prod_candidate);
+                            prod_out = Some(ks_prod);
                             out_rate = rate;
                             exclusive_played = true;
                             exclusive_done = true;
-                            self.excl_handle = Some(handle);
-                            self.main_output_mode = String::from("Exclusive");
-                            out_note = format!(" · выход Exclusive ({label})");
+                            self.ks_handle = Some(handle);
+                            self.main_output_mode = String::from("WDM-KS (без захвата Discord)");
+                            out_note = format!(" · выход WDM-KS (без захвата Discord) ({label})");
                         }
-                        Err(reason) => {
-                            self.main_output_mode = String::from("Shared");
-                            out_note = format!(" · выход Shared, Exclusive недоступен: {reason}");
+                        Err(ks_reason) => {
+                            let endpoint_id = dev.id().map(|d| d.id().to_string()).unwrap_or_default();
+                            let out_rb = HeapRb::<f32>::new(OUT_CAPACITY);
+                            let (prod_candidate, cons_candidate) = out_rb.split();
+                            match exclusive::try_start(&endpoint_id, &dev_name, cons_candidate, self.out_error.clone(), self.excl_stop.clone()) {
+                                Ok((handle, rate, label)) => {
+                                    prod_out = Some(prod_candidate);
+                                    out_rate = rate;
+                                    exclusive_played = true;
+                                    exclusive_done = true;
+                                    self.excl_handle = Some(handle);
+                                    self.main_output_mode = String::from("Exclusive");
+                                    out_note = format!(" · выход Exclusive ({label}); WDM-KS недоступен: {ks_reason}");
+                                }
+                                Err(reason) => {
+                                    self.main_output_mode = String::from("Shared");
+                                    out_note = format!(" · выход Shared; WDM-KS: {ks_reason}; Exclusive: {reason}");
+                                }
+                            }
                         }
                     }
                 }
@@ -1649,6 +1996,7 @@ impl AudioEngine {
     fn stop_inner(&mut self) {
         self.running.store(false, Ordering::Relaxed);
         self.excl_stop.store(true, Ordering::Relaxed);
+        self.ks_stop.store(true, Ordering::Relaxed);
         self.streams.clear();
         if let Some(h) = self.dsp_handle.take() {
             let _ = h.join();
@@ -1656,7 +2004,11 @@ impl AudioEngine {
         if let Some(h) = self.excl_handle.take() {
             let _ = h.join();
         }
+        if let Some(h) = self.ks_handle.take() {
+            let _ = h.join();
+        }
         self.excl_stop = Arc::new(AtomicBool::new(false));
+        self.ks_stop = Arc::new(AtomicBool::new(false));
         if let Some(control) = &self.pad_control {
             control.detach();
         }
