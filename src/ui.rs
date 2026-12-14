@@ -1224,6 +1224,21 @@ impl VoiceApp {
             }
             let _ = save_config(&config);
         }
+        if config.soundpad_pads.iter().all(|p| p.path.is_none()) {
+            let legacy_path = config_path().with_file_name("soundpad.json");
+            if let Ok(text) = std::fs::read_to_string(&legacy_path) {
+                if let Ok(legacy) = serde_json::from_str::<SoundpadConfig>(&text) {
+                    let legacy = legacy.sanitized();
+                    if legacy.pads.iter().any(|p| p.path.is_some()) {
+                        config.soundpad_pads = legacy.pads;
+                        config.soundpad_master_gain_db = legacy.master_gain_db;
+                        config.soundpad_pad_monitor = legacy.pad_monitor;
+                        config.soundpad_stop_hotkey = legacy.stop_hotkey;
+                        let _ = save_config(&config);
+                    }
+                }
+            }
+        }
         let shared = Arc::new(SharedParams::new(&config));
         let meters = Arc::new(Meters::new());
         let mut engine = AudioEngine::new(shared.clone(), meters.clone());
