@@ -139,6 +139,8 @@ pub struct Config {
     #[serde(default)]
     pub synth_root: f32,
     #[serde(default)]
+    pub synth_timbre: f32,
+    #[serde(default)]
     pub viz_mode: u32,
     #[serde(default)]
     pub output_gain_db: f32,
@@ -245,6 +247,7 @@ impl Default for Config {
             synth_enabled: false,
             synth_mode: 0.0,
             synth_root: 0.0,
+            synth_timbre: 0.0,
             viz_mode: 0,
             output_gain_db: 0.0,
             monitor_gain_db: 0.0,
@@ -312,7 +315,16 @@ impl Config {
         self.bitcrush_downsample = clamp_f(self.bitcrush_downsample, 1.0, 24.0, 1.0).round();
         self.ringmod_freq = clamp_f(self.ringmod_freq, 20.0, 1200.0, 220.0);
         self.ringmod_mix = clamp_f(self.ringmod_mix, 0.0, 1.0, 0.5);
-        self.synth_mode = clamp_f(self.synth_mode, 0.0, 4.0, 0.0);
+        self.synth_timbre = clamp_f(self.synth_timbre, 0.0, 3.0, 0.0).round();
+        let raw_synth_mode = self.synth_mode.round();
+        if raw_synth_mode == 3.0 {
+            self.synth_mode = 2.0;
+            self.synth_timbre = 3.0;
+        } else if raw_synth_mode == 1.0 || raw_synth_mode == 2.0 || raw_synth_mode == 4.0 {
+            self.synth_mode = raw_synth_mode;
+        } else {
+            self.synth_mode = 0.0;
+        }
         self.synth_root = clamp_f(self.synth_root, 0.0, 11.0, 0.0).round();
         self.viz_mode = self.viz_mode.min(2);
         self.output_gain_db = clamp_f(self.output_gain_db, -30.0, 12.0, 0.0);

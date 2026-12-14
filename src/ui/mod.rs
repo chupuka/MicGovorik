@@ -1,4 +1,4 @@
-use crate::audio::{enumerate_devices, pick_vbcable_input, AudioEngine};
+use crate::audio::{enumerate_devices, is_vbcable_input_device, pick_vbcable_input, AudioEngine, VBAN_CONFIG_KEY};
 use crate::soundpad::{HotkeyTarget, PadControl, PadStatus, PlayMode, SoundpadConfig, PAD_COUNT};
 use crate::state::{
     autostart_in_tray_enabled, cascade_db, config_path, eq_coefficients, factory_presets, linear_to_db, load_config, load_user_presets,
@@ -64,6 +64,9 @@ pub struct VoiceApp {
     aurora_warm: f32,
     aurora_phase: f64,
     rack_open: bool,
+    rack_tab: u8,
+    settings_open: bool,
+    preset_rename: bool,
     sp_ctx_pad: Option<usize>,
     sp_ctx_pos: egui::Pos2,
     calib_prev_status: u32,
@@ -77,13 +80,18 @@ pub struct VoiceApp {
     myinst_loading: bool,
     myinst_preview_url: Option<String>,
     myinst_preview_until: Option<Instant>,
-    myinst_status: String,
+    myinst_preview_started: Option<Instant>,
     myinst_rx: Option<std::sync::mpsc::Receiver<MyinstMsg>>,
     myinst_page: usize,
     myinst_loading_more: bool,
     myinst_end: bool,
     myinst_active_query: String,
     myinst_durations: std::collections::HashMap<String, f32>,
+    myinst_dur_tx: std::sync::mpsc::Sender<(String, Option<f32>)>,
+    myinst_dur_rx: std::sync::mpsc::Receiver<(String, Option<f32>)>,
+    myinst_dur_seen: std::collections::HashSet<String>,
+    myinst_dur_queue: std::collections::VecDeque<String>,
+    myinst_dur_active: usize,
     saved_config: Config,
     prev_config: Config,
     last_change: Instant,
@@ -148,6 +156,74 @@ fn make_grain_texture(ctx: &egui::Context) -> egui::TextureHandle {
     ctx.load_texture("fine_grain", image, egui::TextureOptions::LINEAR)
 }
 
+static LIQUID_PROGRAM: std::sync::OnceLock<Option<eframe::glow::Program>> = std::sync::OnceLock::new();
+
+const LIQUID_VS: &str = "#version 330 core\nvoid main() { vec2 p = vec2(float((gl_VertexID << 1) & 2), float(gl_VertexID & 2)); gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0); }";
+
+const LIQUID_FS: &str = "#version 330 core\nprecision highp float;\nuniform vec2 u_res;\nuniform float u_time;\nuniform float u_energy;\nuniform float u_warm;\nout vec4 frag_color;\nfloat hashv(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }\nfloat noisev(vec2 p) { vec2 i = floor(p); vec2 f = fract(p); f = f * f * (3.0 - 2.0 * f); return mix(mix(hashv(i), hashv(i + vec2(1.0, 0.0)), f.x), mix(hashv(i + vec2(0.0, 1.0)), hashv(i + vec2(1.0, 1.0)), f.x), f.y); }\nvoid main() { vec2 uv = gl_FragCoord.xy / u_res; vec2 p = uv * vec2(2.2, 1.4); float t = u_time * 0.05; vec2 warp = vec2(noisev(p * 1.4 + vec2(t * 0.7, -t * 0.5)), noisev(p * 1.7 + vec2(-t * 0.4, t * 0.8))); vec2 q = p + (warp - 0.5) * 1.6; float w2 = noisev(q * 2.3 + vec2(-t * 0.3, t * 0.45)); vec2 r = q + (vec2(w2, noisev(q * 2.0 + 7.3)) - 0.5) * 1.1; float f = noisev(r * 1.6 + vec2(t * 0.25, -t * 0.18)); float f2 = noisev(r * 3.4 - vec2(t * 0.12)); vec3 obsidian = vec3(0.027, 0.027, 0.035); vec3 graphite = vec3(0.118, 0.118, 0.149); vec3 metallic = vec3(0.173, 0.173, 0.212); vec3 ruby = vec3(0.231, 0.055, 0.078); vec3 col = mix(obsidian, graphite, smoothstep(0.25, 0.75, f)); col = mix(col, metallic, smoothstep(0.55, 0.95, f2) * 0.7); float ruby_mask = smoothstep(0.62, 0.95, noisev(r * 1.1 + 3.7)) * (0.35 + 0.65 * u_warm); col = mix(col, ruby, ruby_mask * 0.85); col += (f2 - 0.5) * 0.03 * (0.5 + u_energy); float grain = hashv(gl_FragCoord.xy + fract(u_time) * 371.0) - 0.5; col += grain * 0.028; frag_color = vec4(col, 1.0); }";
+
+fn liquid_compile(gl: &eframe::glow::Context) -> Option<eframe::glow::Program> {
+    use eframe::glow::HasContext;
+    unsafe {
+        let vs = gl.create_shader(eframe::glow::VERTEX_SHADER).ok()?;
+        gl.shader_source(vs, LIQUID_VS);
+        gl.compile_shader(vs);
+        if !gl.get_shader_compile_status(vs) {
+            gl.delete_shader(vs);
+            return None;
+        }
+        let fs = gl.create_shader(eframe::glow::FRAGMENT_SHADER).ok()?;
+        gl.shader_source(fs, LIQUID_FS);
+        gl.compile_shader(fs);
+        if !gl.get_shader_compile_status(fs) {
+            gl.delete_shader(vs);
+            gl.delete_shader(fs);
+            return None;
+        }
+        let prog = gl.create_program().ok()?;
+        gl.attach_shader(prog, vs);
+        gl.attach_shader(prog, fs);
+        gl.link_program(prog);
+        let ok = gl.get_program_link_status(prog);
+        gl.delete_shader(vs);
+        gl.delete_shader(fs);
+        if ok {
+            Some(prog)
+        } else {
+            None
+        }
+    }
+}
+
+fn liquid_paint(info: egui::PaintCallbackInfo, painter: &eframe::egui_glow::Painter, t: f32, energy: f32, warm: f32) {
+    use eframe::glow::HasContext;
+    let gl = painter.gl();
+    let program = LIQUID_PROGRAM.get_or_init(|| liquid_compile(gl));
+    let Some(program) = program else {
+        return;
+    };
+    unsafe {
+        gl.viewport(0, 0, info.screen_size_px[0] as i32, info.screen_size_px[1] as i32);
+        gl.disable(eframe::glow::DEPTH_TEST);
+        gl.disable(eframe::glow::BLEND);
+        gl.use_program(Some(program.clone()));
+        if let Some(loc) = gl.get_uniform_location(*program, "u_time") {
+            gl.uniform_1_f32(Some(&loc), t);
+        }
+        if let Some(loc) = gl.get_uniform_location(*program, "u_res") {
+            gl.uniform_2_f32(Some(&loc), info.screen_size_px[0] as f32, info.screen_size_px[1] as f32);
+        }
+        if let Some(loc) = gl.get_uniform_location(*program, "u_energy") {
+            gl.uniform_1_f32(Some(&loc), energy);
+        }
+        if let Some(loc) = gl.get_uniform_location(*program, "u_warm") {
+            gl.uniform_1_f32(Some(&loc), warm);
+        }
+        gl.draw_arrays(eframe::glow::TRIANGLES, 0, 3);
+        gl.use_program(None);
+    }
+}
+
 fn sounds_dir_path() -> std::path::PathBuf {
     crate::state::sounds_dir_path()
 }
@@ -159,6 +235,7 @@ mod console;
 mod header;
 mod pads;
 mod rack;
+mod rack_tabs;
 mod theme;
 mod viz;
 mod search;
@@ -184,12 +261,21 @@ impl VoiceApp {
         }
         let mut config = load_config();
         let (input_devices, output_devices) = enumerate_devices();
-        if !config_path().exists() {
-            if config.output_device.is_none() {
-                if let Some(picked) = pick_vbcable_input(&output_devices) {
+        let output_missing = match config.output_device.as_deref() {
+            None => true,
+            Some(key) if key == VBAN_CONFIG_KEY => false,
+            Some(name) => !output_devices.iter().any(|d| d == name),
+        };
+        let mut auto_picked = false;
+        if output_missing {
+            if let Some(picked) = pick_vbcable_input(&output_devices) {
+                if config.output_device.as_deref() != Some(picked.as_str()) {
                     config.output_device = Some(picked);
+                    auto_picked = true;
                 }
             }
+        }
+        if !config_path().exists() || auto_picked {
             let _ = save_config(&config);
         }
         if config.soundpad_pads.iter().all(|p| p.path.is_none()) {
@@ -247,6 +333,7 @@ impl VoiceApp {
         let window_pos0 = config.window_pos;
         let autostart_tray0 = autostart_in_tray_enabled();
         let save_tx = spawn_config_saver();
+        let (myinst_dur_tx, myinst_dur_rx) = std::sync::mpsc::channel();
         Self {
             config,
             shared,
@@ -294,6 +381,9 @@ impl VoiceApp {
             aurora_warm: 0.0,
             aurora_phase: 0.0,
             rack_open: rack_open0,
+            rack_tab: 0,
+            settings_open: false,
+            preset_rename: false,
             sp_ctx_pad: None,
             sp_ctx_pos: egui::Pos2::ZERO,
             calib_prev_status: 0,
@@ -307,13 +397,18 @@ impl VoiceApp {
             myinst_loading: false,
             myinst_preview_url: None,
             myinst_preview_until: None,
-            myinst_status: String::new(),
+            myinst_preview_started: None,
             myinst_rx: None,
             myinst_page: 1,
             myinst_loading_more: false,
             myinst_end: false,
             myinst_active_query: String::new(),
             myinst_durations: std::collections::HashMap::new(),
+            myinst_dur_tx,
+            myinst_dur_rx,
+            myinst_dur_seen: std::collections::HashSet::new(),
+            myinst_dur_queue: std::collections::VecDeque::new(),
+            myinst_dur_active: 0,
             saved_config,
             prev_config,
             last_change: Instant::now(),
@@ -373,6 +468,34 @@ impl VoiceApp {
         self.dirty = true;
     }
 
+    pub(super) fn vbcable_available(&self) -> bool {
+        self.output_devices.iter().any(|name| is_vbcable_input_device(name))
+    }
+
+    pub(super) fn refresh_audio_devices(&mut self) {
+        let (ins, outs) = enumerate_devices();
+        self.input_devices = ins;
+        self.output_devices = outs;
+        let output_missing = match self.config.output_device.as_deref() {
+            None => true,
+            Some(key) if key == VBAN_CONFIG_KEY => false,
+            Some(name) => !self.output_devices.iter().any(|d| d == name),
+        };
+        let mut picked_now = false;
+        if output_missing {
+            if let Some(picked) = pick_vbcable_input(&self.output_devices) {
+                if self.config.output_device.as_deref() != Some(picked.as_str()) {
+                    self.config.output_device = Some(picked);
+                    picked_now = true;
+                    self.touch();
+                }
+            }
+        }
+        if picked_now {
+            self.restart_engine();
+        }
+    }
+
     fn restart_engine(&mut self) {
         match self.engine.start(self.config.input_device.as_deref(), self.config.output_device.as_deref(), self.config.monitor_device.as_deref()) {
             Ok(s) => {
@@ -388,39 +511,58 @@ impl VoiceApp {
 }
 
 impl VoiceApp {
-    fn draw_bg(&self, ui: &mut egui::Ui) {
+    fn draw_bg(&self, ui: &mut egui::Ui, use_gl: bool) {
         let rect = ui.available_rect_before_wrap();
         let painter = ui.painter();
-        painter.rect_filled(rect, 0.0, egui::Color32::from_rgb(16, 17, 21));
-        if let Some(tex) = &self.bg_texture {
+        painter.rect_filled(rect, 0.0, egui::Color32::from_rgb(7, 7, 9));
+        if use_gl {
             let energy = ((self.vu_in_db + 55.0) / 35.0).clamp(0.0, 1.0);
             let warm = self.aurora_warm.clamp(0.0, 1.0);
-            let phase = self.aurora_phase as f32;
-            let cyan = egui::Color32::from_rgb(94, 158, 255);
-            let coral = egui::Color32::from_rgb(255, 107, 74);
-            let voice_col = mixc(cyan, coral, warm);
-            let max_dim = rect.width().max(rect.height());
-            let spots: [(egui::Pos2, f32, egui::Color32, f32); 5] = [
-                (egui::pos2(rect.left() + rect.width() * (0.32 + 0.05 * (phase * 0.9).sin()), rect.top() + rect.height() * (0.40 + 0.04 * (phase * 0.7 + 1.3).cos())), (0.34 + 0.13 * energy) * max_dim, voice_col, 0.34 + 0.30 * energy),
-                (egui::pos2(rect.left() + rect.width() * (0.86 + 0.04 * (phase * 0.5 + 2.0).sin()), rect.top() + rect.height() * 0.06), 0.44 * max_dim, egui::Color32::from_rgb(99, 102, 241), 0.36),
-                (egui::pos2(rect.left() + rect.width() * 0.94, rect.top() + rect.height() * (0.88 + 0.03 * (phase * 0.6).cos())), 0.36 * max_dim, coral, 0.10 + 0.42 * warm),
-                (egui::pos2(rect.left() + rect.width() * 0.04, rect.top() + rect.height() * (0.92 + 0.03 * (phase * 0.8 + 0.7).sin())), 0.40 * max_dim, egui::Color32::from_rgb(139, 92, 246), 0.26),
-                (egui::pos2(rect.left() + rect.width() * (0.68 + 0.05 * (phase * 0.4 + 4.0).cos()), rect.top() + rect.height() * 0.62), 0.30 * max_dim, egui::Color32::from_rgb(45, 212, 191), 0.18),
-            ];
-            let mut mesh = egui::epaint::Mesh { vertices: Vec::with_capacity(20), indices: Vec::with_capacity(30), ..Default::default() };
-            for (center, radius, col, alpha) in spots {
-                let base = mesh.vertices.len() as u32;
-                let tint = egui::Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), (alpha.clamp(0.0, 1.0) * 255.0) as u8);
-                let corners = [
-                    (egui::pos2(center.x - radius, center.y - radius), egui::Pos2::ZERO),
-                    (egui::pos2(center.x + radius, center.y - radius), egui::pos2(1.0, 0.0)),
-                    (egui::pos2(center.x + radius, center.y + radius), egui::pos2(1.0, 1.0)),
-                    (egui::pos2(center.x - radius, center.y + radius), egui::pos2(0.0, 1.0)),
-                ];
-                for (pos, uv) in corners {
-                    mesh.vertices.push(egui::epaint::Vertex { pos, uv, color: tint });
+            let t = self.aurora_phase as f32;
+            let callback = eframe::egui_glow::painter::CallbackFn::new(move |info, painter| {
+                liquid_paint(info, painter, t, energy, warm);
+            });
+            ui.ctx().layer_painter(egui::LayerId::background()).add(egui::PaintCallback { rect, callback: std::sync::Arc::new(callback) });
+        } else if let Some(tex) = &self.bg_texture {
+            let energy = ((self.vu_in_db + 55.0) / 35.0).clamp(0.0, 1.0);
+            let warm = self.aurora_warm.clamp(0.0, 1.0);
+            let t = self.aurora_phase as f32;
+            let obsidian = egui::Color32::from_rgb(7, 7, 9);
+            let graphite = egui::Color32::from_rgb(24, 24, 31);
+            let metallic = egui::Color32::from_rgb(36, 36, 45);
+            let ruby = egui::Color32::from_rgb(45, 11, 16);
+            let cols = 48usize;
+            let rows = 30usize;
+            let margin = 0.08f32;
+            let mut mesh = egui::epaint::Mesh { vertices: Vec::with_capacity((cols + 1) * (rows + 1)), indices: Vec::with_capacity(cols * rows * 6), ..Default::default() };
+            for iy in 0..=rows {
+                for ix in 0..=cols {
+                    let u = -margin + (1.0 + 2.0 * margin) * (ix as f32) / (cols as f32);
+                    let v = -margin + (1.0 + 2.0 * margin) * (iy as f32) / (rows as f32);
+                    let mut wx = u;
+                    let mut wy = v;
+                    wx += 0.045 * (wy * 7.0 + t * 0.16).sin() + 0.02 * (wy * 15.0 - t * 0.09).cos();
+                    wy += 0.045 * (wx * 8.0 - t * 0.13).cos() + 0.02 * (wx * 13.0 + t * 0.07).sin();
+                    let flow1 = 0.5 + 0.5 * (wx * 6.5 + 1.8 * (wy * 4.5 - t * 0.08).sin() + t * 0.05).sin();
+                    let flow2 = 0.5 + 0.5 * (wy * 7.5 - 1.8 * (wx * 3.5 + t * 0.06).sin() - t * 0.04).cos();
+                    let mut col = mixc(obsidian, graphite, flow1);
+                    col = mixc(col, metallic, flow2.powf(3.0) * 0.75);
+                    let ruby_wave = (wx * 3.2 - t * 0.045).sin() * (wy * 2.6 + t * 0.03).cos();
+                    let ruby_m = ruby_wave.max(0.0).powf(3.0) * (0.35 + 0.65 * warm);
+                    col = mixc(col, ruby, ruby_m.clamp(0.0, 0.85));
+                    col = mixc(col, graphite, energy * 0.12);
+                    let pos = egui::pos2(rect.left() + wx * rect.width(), rect.top() + wy * rect.height());
+                    mesh.vertices.push(egui::epaint::Vertex { pos, uv: egui::pos2(0.5, 0.5), color: col });
                 }
-                mesh.indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+            }
+            for iy in 0..rows {
+                for ix in 0..cols {
+                    let a = (iy * (cols + 1) + ix) as u32;
+                    let b = a + 1;
+                    let c = a + (cols + 1) as u32;
+                    let d = c + 1;
+                    mesh.indices.extend_from_slice(&[a, b, c, b, d, c]);
+                }
             }
             mesh.texture_id = tex.id();
             painter.add(egui::Shape::Mesh(mesh.into()));
@@ -475,7 +617,7 @@ impl eframe::App for VoiceApp {
         }
     }
 
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         if ctx.input(|i| i.viewport().close_requested()) && self.exit_requested {
             self.capture_window_pos(&ctx);
@@ -505,10 +647,11 @@ impl eframe::App for VoiceApp {
         self.poll(focused);
         self.poll_myinst();
         self.soundpad_input(&ctx);
+        let gl_ok = frame.gl().is_some() && !LIQUID_PROGRAM.get().map(|p| p.is_none()).unwrap_or(false);
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(egui::Color32::TRANSPARENT).inner_margin(egui::Margin::same(0)))
             .show(ui, |ui| {
-                self.draw_bg(ui);
+                self.draw_bg(ui, gl_ok);
                 self.header_bar(ui);
                 let rest = ui.available_rect_before_wrap();
                 if self.myinst_open {

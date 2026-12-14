@@ -1,7 +1,8 @@
 use super::theme::*;
 use super::*;
 
-use super::viz::{draw_silk_spectrum, mixer_strip};
+use super::viz::{draw_studio_spectrum, mixer_strip};
+
 impl VoiceApp {
     pub(super) fn preset_match(&self, cfg: &Config) -> bool {
         let mut exp = cfg.clone();
@@ -32,7 +33,7 @@ impl VoiceApp {
             (c.radio_mix - cfg.radio_mix.clamp(0.0, 1.0)).abs() <= 0.01 && c.radio_noise == cfg.radio_noise && c.radio_roger == cfg.radio_roger && c.reverb_enabled == cfg.reverb_enabled &&
             (c.reverb_room_size - cfg.reverb_room_size.clamp(0.0, 1.0)).abs() <= 0.01 && (c.reverb_damping - cfg.reverb_damping.clamp(0.0, 1.0)).abs() <= 0.01 &&
             (c.reverb_mix - cfg.reverb_mix.clamp(0.0, 1.0)).abs() <= 0.01 && (c.output_gain_db - cfg.output_gain_db.clamp(-30.0, 12.0)).abs() <= 0.05 &&
-            (c.monitor_gain_db - cfg.monitor_gain_db.clamp(-30.0, 12.0)).abs() <= 0.05 && c.voice_muted == cfg.voice_muted && c.pad_muted == cfg.pad_muted && c.lowmid_enabled == cfg.lowmid_enabled && c.presence_enabled == cfg.presence_enabled && (c.lowmid_freq - cfg.lowmid_freq.clamp(20.0, 20_000.0)).abs() <= 0.05 && (c.lowmid_gain_db - cfg.lowmid_gain_db.clamp(-18.0, 18.0)).abs() <= 0.05 && (c.lowmid_q - cfg.lowmid_q.clamp(0.15, 12.0)).abs() <= 0.05 && (c.presence_freq - cfg.presence_freq.clamp(20.0, 20_000.0)).abs() <= 0.05 && (c.presence_gain_db - cfg.presence_gain_db.clamp(-18.0, 18.0)).abs() <= 0.05 && (c.presence_q - cfg.presence_q.clamp(0.15, 12.0)).abs() <= 0.05 && (c.low_shelf_freq - cfg.low_shelf_freq.clamp(20.0, 20_000.0)).abs() <= 0.05 && (c.low_shelf_s - cfg.low_shelf_s.clamp(0.1, 1.0)).abs() <= 0.05 && (c.high_shelf_freq - cfg.high_shelf_freq.clamp(20.0, 20_000.0)).abs() <= 0.05 && (c.high_shelf_s - cfg.high_shelf_s.clamp(0.1, 1.0)).abs() <= 0.05 && c.distortion_enabled == cfg.distortion_enabled && (c.distortion_mode - cfg.distortion_mode.clamp(0.0, 4.0)).abs() <= 0.01 && (c.distortion_drive - cfg.distortion_drive.clamp(0.0, 1.0)).abs() <= 0.01 && (c.distortion_mix - cfg.distortion_mix.clamp(0.0, 1.0)).abs() <= 0.01 && c.bitcrush_enabled == cfg.bitcrush_enabled && (c.bitcrush_bits - cfg.bitcrush_bits.clamp(2.0, 16.0)).abs() <= 0.01 && (c.bitcrush_downsample - cfg.bitcrush_downsample.clamp(1.0, 24.0)).abs() <= 0.01 && c.ringmod_enabled == cfg.ringmod_enabled && (c.ringmod_freq - cfg.ringmod_freq.clamp(20.0, 1200.0)).abs() <= 0.01 && (c.ringmod_mix - cfg.ringmod_mix.clamp(0.0, 1.0)).abs() <= 0.01 && c.synth_enabled == cfg.synth_enabled && (c.synth_mode - cfg.synth_mode.clamp(0.0, 4.0)).abs() <= 0.01 && (c.synth_root - cfg.synth_root.clamp(0.0, 11.0)).abs() <= 0.01
+            (c.monitor_gain_db - cfg.monitor_gain_db.clamp(-30.0, 12.0)).abs() <= 0.05 && c.voice_muted == cfg.voice_muted && c.pad_muted == cfg.pad_muted && c.lowmid_enabled == cfg.lowmid_enabled && c.presence_enabled == cfg.presence_enabled && (c.lowmid_freq - cfg.lowmid_freq.clamp(20.0, 20_000.0)).abs() <= 0.05 && (c.lowmid_gain_db - cfg.lowmid_gain_db.clamp(-18.0, 18.0)).abs() <= 0.05 && (c.lowmid_q - cfg.lowmid_q.clamp(0.15, 12.0)).abs() <= 0.05 && (c.presence_freq - cfg.presence_freq.clamp(20.0, 20_000.0)).abs() <= 0.05 && (c.presence_gain_db - cfg.presence_gain_db.clamp(-18.0, 18.0)).abs() <= 0.05 && (c.presence_q - cfg.presence_q.clamp(0.15, 12.0)).abs() <= 0.05 && (c.low_shelf_freq - cfg.low_shelf_freq.clamp(20.0, 20_000.0)).abs() <= 0.05 && (c.low_shelf_s - cfg.low_shelf_s.clamp(0.1, 1.0)).abs() <= 0.05 && (c.high_shelf_freq - cfg.high_shelf_freq.clamp(20.0, 20_000.0)).abs() <= 0.05 && (c.high_shelf_s - cfg.high_shelf_s.clamp(0.1, 1.0)).abs() <= 0.05 && c.distortion_enabled == cfg.distortion_enabled && (c.distortion_mode - cfg.distortion_mode.clamp(0.0, 4.0)).abs() <= 0.01 && (c.distortion_drive - cfg.distortion_drive.clamp(0.0, 1.0)).abs() <= 0.01 && (c.distortion_mix - cfg.distortion_mix.clamp(0.0, 1.0)).abs() <= 0.01 && c.bitcrush_enabled == cfg.bitcrush_enabled && (c.bitcrush_bits - cfg.bitcrush_bits.clamp(2.0, 16.0)).abs() <= 0.01 && (c.bitcrush_downsample - cfg.bitcrush_downsample.clamp(1.0, 24.0)).abs() <= 0.01 && c.ringmod_enabled == cfg.ringmod_enabled && (c.ringmod_freq - cfg.ringmod_freq.clamp(20.0, 1200.0)).abs() <= 0.01 && (c.ringmod_mix - cfg.ringmod_mix.clamp(0.0, 1.0)).abs() <= 0.01 && c.synth_enabled == cfg.synth_enabled && (c.synth_mode - cfg.synth_mode.clamp(0.0, 4.0)).abs() <= 0.01 && (c.synth_root - cfg.synth_root.clamp(0.0, 11.0)).abs() <= 0.01 && (c.synth_timbre - cfg.synth_timbre.clamp(0.0, 3.0)).abs() <= 0.01
     }
 
     pub(super) fn active_preset_name(&self) -> Option<String> {
@@ -157,13 +158,7 @@ impl VoiceApp {
         self.instant_save = true;
     }
 
-    pub(super) fn save_current_preset(&mut self) {
-        let name = self.preset_name.trim().to_string();
-        if name.is_empty() {
-            self.preset_message = String::from("\u{0412}\u{0432}\u{0435}\u{0434}\u{0438}\u{0442}\u{0435} \u{0438}\u{043C}\u{044F} \u{043F}\u{0440}\u{0435}\u{0441}\u{0435}\u{0442}\u{0430}");
-            self.preset_msg_at = Instant::now();
-            return;
-        }
+    pub(super) fn stripped_preset_config(&self) -> Config {
         let mut cfg = self.config.clone();
         cfg.input_device = None;
         cfg.output_device = None;
@@ -179,6 +174,86 @@ impl VoiceApp {
         cfg.soundpad_pad_monitor = false;
         cfg.soundpad_stop_hotkey = None;
         cfg.default_voice_preset = None;
+        cfg
+    }
+
+    pub(super) fn overwrite_preset(&mut self, is_factory: bool, idx: usize, name: &str) {
+        let cfg = self.stripped_preset_config();
+        if is_factory {
+            if let Some(slot) = self.factory.get_mut(idx) {
+                slot.1 = cfg;
+            }
+        } else if let Some(p) = self.user_presets.get_mut(idx) {
+            p.config = cfg;
+        }
+        let _ = save_user_presets(&self.user_presets);
+        self.preset_message = format!("Пресет перезаписан: {name}");
+        self.preset_msg_at = Instant::now();
+        self.dirty = true;
+    }
+
+    pub(super) fn rename_preset(&mut self, is_factory: bool, idx: usize, old_name: &str, new_name: &str) {
+        if is_factory {
+            let leaked: &'static str = Box::leak(new_name.to_string().into_boxed_str());
+            if let Some(slot) = self.factory.get_mut(idx) {
+                slot.0 = leaked;
+            }
+        } else {
+            if let Some(p) = self.user_presets.get_mut(idx) {
+                p.name = new_name.to_string();
+            }
+            let _ = save_user_presets(&self.user_presets);
+        }
+        if let Some(hk) = self.config.preset_hotkeys.remove(old_name) {
+            self.config.preset_hotkeys.insert(new_name.to_string(), hk);
+            self.sync_preset_hotkeys();
+        }
+        if self.config.default_voice_preset.as_deref() == Some(old_name) {
+            self.config.default_voice_preset = Some(new_name.to_string());
+        }
+        self.preset_message = format!("Пресет переименован: {new_name}");
+        self.preset_msg_at = Instant::now();
+        self.touch();
+    }
+
+    pub(super) fn delete_preset(&mut self, is_factory: bool, idx: usize, name: &str) {
+        if is_factory {
+            if idx < self.factory.len() {
+                self.factory.remove(idx);
+            }
+        } else {
+            if idx < self.user_presets.len() {
+                self.user_presets.remove(idx);
+            }
+            let _ = save_user_presets(&self.user_presets);
+        }
+        self.config.preset_hotkeys.remove(name);
+        self.sync_preset_hotkeys();
+        if self.config.default_voice_preset.as_deref() == Some(name) {
+            self.config.default_voice_preset = Some(String::from("Ровный"));
+        }
+        match self.preset_sel {
+            Some((f, i)) if f == is_factory && i == idx => {
+                self.preset_sel = None;
+            }
+            Some((f, i)) if f == is_factory && i > idx => {
+                self.preset_sel = Some((f, i - 1));
+            }
+            _ => {}
+        }
+        self.preset_message = format!("Пресет удалён: {name}");
+        self.preset_msg_at = Instant::now();
+        self.touch();
+    }
+
+    pub(super) fn save_current_preset(&mut self) {
+        let name = self.preset_name.trim().to_string();
+        if name.is_empty() {
+            self.preset_message = String::from("\u{0412}\u{0432}\u{0435}\u{0434}\u{0438}\u{0442}\u{0435} \u{0438}\u{043C}\u{044F} \u{043F}\u{0440}\u{0435}\u{0441}\u{0435}\u{0442}\u{0430}");
+            self.preset_msg_at = Instant::now();
+            return;
+        }
+        let cfg = self.stripped_preset_config();
         let mut message = format!("\u{041F}\u{0440}\u{0435}\u{0441}\u{0435}\u{0442} \u{0441}\u{043E}\u{0445}\u{0440}\u{0430}\u{043D}\u{0451}\u{043D}: {name}");
         if let Some(existing) = self.user_presets.iter_mut().find(|p| p.name == name) {
             existing.config = cfg;
@@ -199,20 +274,27 @@ impl VoiceApp {
         let mut col = ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(egui::Layout::top_down(egui::Align::Min)));
         col.spacing_mut().item_spacing.y = 0.0;
         let ui = &mut col;
-        let hero_h = (rect.height() * 0.18).clamp(88.0, 132.0);
+        let hero_h = (rect.height() * 0.15).clamp(72.0, 104.0);
         let (hero, _hero_resp) = ui.allocate_exact_size(egui::vec2(rect.width(), hero_h), egui::Sense::hover());
         {
             let (_body, _ch) = begin_card(ui, hero, "Спектр", C_CYAN, true, None, None);
         }
         let hero_body = ui.new_child(egui::UiBuilder::new().max_rect(egui::Rect::from_min_max(egui::pos2(hero.left() + 12.0, hero.top() + 38.0), egui::pos2(hero.right() - 12.0, hero.bottom() - 12.0))).layout(egui::Layout::top_down(egui::Align::Min)));
-        if self.gr_display_db < -0.4 {
+        {
             let bp = ui.painter();
-            let brect = egui::Rect::from_min_size(egui::pos2(hero.right() - 104.0, hero.top() + 12.0), egui::vec2(92.0, 20.0));
-            bp.rect_filled(brect, 10.0, rgba(255, 107, 74, 52));
-            bp.text(brect.center(), egui::Align2::CENTER_CENTER, format!("GR {:.1} dB", self.gr_display_db), egui::FontId::monospace(10.5), egui::Color32::from_rgb(255, 176, 120));
+            let active_gr = self.gr_display_db < -0.4;
+            let brect = egui::Rect::from_min_size(egui::pos2(hero.right() - 108.0, hero.top() + 12.0), egui::vec2(96.0, 20.0));
+            let (bfill, bstroke, btext) = if active_gr {
+                (rgba(255, 59, 48, 52), rgba(255, 59, 48, 120), egui::Color32::from_rgb(255, 176, 120))
+            } else {
+                (rgba(255, 255, 255, 10), rgba(255, 255, 255, 18), C_MUTED)
+            };
+            bp.rect_filled(brect, 8.0, bfill);
+            bp.rect_stroke(brect, 8.0, egui::Stroke::new(1.0, bstroke), egui::StrokeKind::Inside);
+            bp.text(brect.center(), egui::Align2::CENTER_CENTER, format!("GR {:.1} dB", self.gr_display_db), egui::FontId::monospace(10.5), btext);
         }
         let dim = if self.config.gate_enabled && !self.gate_lamp && self.vad_level < 0.3 { 0.45 } else { 1.0 };
-        draw_silk_spectrum(hero_body.painter(), hero_body.max_rect(), &self.fft.levels, &self.fft_in.levels, dim, self.gr_display_db, 1.0);
+        draw_studio_spectrum(hero_body.painter(), hero_body.max_rect(), &self.fft.levels, self.fft.peaks_levels(), dim);
         ui.add_space(12.0);
         {
             let (lrect, _lrect_resp) = ui.allocate_exact_size(egui::vec2(rect.width(), 24.0), egui::Sense::hover());
@@ -226,17 +308,25 @@ impl VoiceApp {
                 let tp = ui.painter();
                 let is_on = self.preset_tab == tab;
                 let tab_fill = if is_on {
-                    rgba(94, 158, 255, 46)
+                    egui::Color32::from_rgb(58, 18, 22)
                 } else if tresp.hovered() {
-                    rgba(255, 255, 255, 28)
+                    egui::Color32::from_rgb(34, 34, 42)
                 } else {
-                    rgba(255, 255, 255, 14)
+                    egui::Color32::from_rgb(26, 26, 32)
                 };
-                tp.rect_filled(trect, 7.0, tab_fill);
                 if is_on {
-                    tp.rect_stroke(trect, 7.0, egui::Stroke::new(1.0, egui::Color32::from_rgb(94, 158, 255)), egui::StrokeKind::Inside);
+                    tp.rect_filled(trect.expand(1.5), 8.0, rgba(255, 59, 48, 26));
                 }
-                tp.text(trect.center(), egui::Align2::CENTER_CENTER, tab_name, egui::FontId::proportional(11.0), if is_on { egui::Color32::from_rgb(168, 203, 255) } else { C_WHITE });
+                tp.rect_filled(trect, 7.0, tab_fill);
+                let tab_stroke = if is_on {
+                    egui::Color32::from_rgb(229, 57, 53)
+                } else if tresp.hovered() {
+                    egui::Color32::from_rgb(69, 69, 82)
+                } else {
+                    egui::Color32::from_rgb(44, 44, 53)
+                };
+                tp.rect_stroke(trect, 7.0, egui::Stroke::new(1.0, tab_stroke), egui::StrokeKind::Inside);
+                tp.text(trect.center(), egui::Align2::CENTER_CENTER, tab_name, egui::FontId::proportional(11.0), if is_on { C_WHITE } else { C_WHITE });
                 if tresp.clicked() {
                     self.preset_tab = tab;
                 }
@@ -304,17 +394,25 @@ impl VoiceApp {
                     let (crect, cresp) = ui.allocate_exact_size(egui::vec2(*cw, 26.0), egui::Sense::click());
                     let cp = ui.painter();
                     let fill = if *active {
-                        rgba(94, 158, 255, 46)
+                        egui::Color32::from_rgb(58, 18, 22)
                     } else if cresp.hovered() {
-                        rgba(255, 255, 255, 28)
+                        egui::Color32::from_rgb(34, 34, 42)
                     } else {
-                        rgba(255, 255, 255, 18)
+                        egui::Color32::from_rgb(26, 26, 32)
                     };
-                    cp.rect_filled(crect, 8.0, fill);
                     if *active {
-                        cp.rect_stroke(crect, 8.0, egui::Stroke::new(1.0, egui::Color32::from_rgb(94, 158, 255)), egui::StrokeKind::Inside);
+                        cp.rect_filled(crect.expand(1.5), 9.0, rgba(255, 59, 48, 26));
                     }
-                    cp.with_clip_rect(crect.shrink(4.0)).text(crect.center(), egui::Align2::CENTER_CENTER, &**label, egui::FontId::proportional(11.5), if *active { egui::Color32::from_rgb(168, 203, 255) } else { C_WHITE });
+                    cp.rect_filled(crect, 8.0, fill);
+                    let chip_stroke = if *active {
+                        egui::Color32::from_rgb(229, 57, 53)
+                    } else if cresp.hovered() {
+                        egui::Color32::from_rgb(69, 69, 82)
+                    } else {
+                        egui::Color32::from_rgb(44, 44, 53)
+                    };
+                    cp.rect_stroke(crect, 8.0, egui::Stroke::new(1.0, chip_stroke), egui::StrokeKind::Inside);
+                    cp.with_clip_rect(crect.shrink(4.0)).text(crect.center(), egui::Align2::CENTER_CENTER, &**label, egui::FontId::proportional(11.5), C_WHITE);
                     if cresp.hovered() { cresp.clone().on_hover_text(&**label); }
                     if cresp.clicked() {
                         if *is_factory {
@@ -349,6 +447,7 @@ impl VoiceApp {
             }
         }
         if let Some((ctx_factory, ctx_idx, ctx_pos)) = pending_ctx {
+            self.preset_rename = false;
             self.preset_ctx = Some((ctx_factory, ctx_idx));
             self.preset_ctx_pos = ctx_pos;
         }
@@ -363,8 +462,14 @@ impl VoiceApp {
             };
             if let Some((ctx_name, ctx_cat)) = ctx_info {
                 if ui.ctx().input(|i| i.key_pressed(egui::Key::Escape)) && self.preset_capture.is_none() {
+                    self.preset_rename = false;
                     self.preset_ctx = None;
                 } else {
+                    let mut rename_open_req = false;
+                    let mut rename_save_req = false;
+                    let mut rename_cancel_req = false;
+                    let mut overwrite_req = false;
+                    let mut delete_req = false;
                     let mut assign_req = false;
                     let mut clear_req = false;
                     let mut base_req = false;
@@ -385,7 +490,33 @@ impl VoiceApp {
                                     ui.add_space(8.0);
                                     if capturing {
                                         ui.label(egui::RichText::new("Нажмите комбинацию (Esc — отмена)…").size(11.0).color(C_AMBER));
+                                    } else if self.preset_rename {
+                                        let rresp = ui.add(egui::TextEdit::singleline(&mut self.preset_name).hint_text("Новое название").desired_width(196.0));
+                                        if rresp.has_focus() && ui.ctx().input(|i| i.key_pressed(egui::Key::Enter)) {
+                                            rename_save_req = true;
+                                        }
+                                        ui.add_space(8.0);
+                                        ui.horizontal(|ui| {
+                                            if glass_btn(ui, "Сохранить", egui::vec2(92.0, 26.0), 1, true).clicked() {
+                                                rename_save_req = true;
+                                            }
+                                            if glass_btn(ui, "Отмена", egui::vec2(92.0, 26.0), 0, true).clicked() {
+                                                rename_cancel_req = true;
+                                            }
+                                        });
                                     } else {
+                                        if glass_btn(ui, "Переименовать", egui::vec2(196.0, 26.0), 0, true).clicked() {
+                                            rename_open_req = true;
+                                        }
+                                        ui.add_space(6.0);
+                                        if glass_btn(ui, "Перезаписать текущими", egui::vec2(196.0, 26.0), 0, true).clicked() {
+                                            overwrite_req = true;
+                                        }
+                                        ui.add_space(6.0);
+                                        if glass_btn(ui, "Удалить", egui::vec2(196.0, 26.0), 2, true).clicked() {
+                                            delete_req = true;
+                                        }
+                                        ui.add_space(6.0);
                                         if glass_btn(ui, "Назначить хоткей", egui::vec2(196.0, 26.0), 0, true).clicked() {
                                             assign_req = true;
                                         }
@@ -406,6 +537,34 @@ impl VoiceApp {
                                     }
                                 });
                         });
+                    if rename_open_req {
+                        self.preset_rename = true;
+                        self.preset_name = ctx_name.clone();
+                    }
+                    if rename_save_req {
+                        let new_name = self.preset_name.trim().to_string();
+                        if new_name.is_empty() {
+                            self.preset_message = String::from("Введите название пресета");
+                            self.preset_msg_at = Instant::now();
+                        } else {
+                            self.rename_preset(ctx_factory, ctx_idx, &ctx_name, &new_name);
+                            self.preset_ctx = None;
+                        }
+                        self.preset_rename = false;
+                    }
+                    if rename_cancel_req {
+                        self.preset_rename = false;
+                    }
+                    if overwrite_req {
+                        self.overwrite_preset(ctx_factory, ctx_idx, &ctx_name);
+                        self.preset_ctx = None;
+                        self.preset_rename = false;
+                    }
+                    if delete_req {
+                        self.delete_preset(ctx_factory, ctx_idx, &ctx_name);
+                        self.preset_ctx = None;
+                        self.preset_rename = false;
+                    }
                     if assign_req {
                         self.preset_capture = Some(ctx_name.clone());
                     }
@@ -477,9 +636,16 @@ impl VoiceApp {
         }
         ui.add_space(12.0);
         {
-            let (srect, _srect_resp) = ui.allocate_exact_size(egui::vec2(rect.width(), 30.0), egui::Sense::hover());
+            let (card_rect, _card_resp) = ui.allocate_exact_size(egui::vec2(rect.width(), 144.0), egui::Sense::hover());
+            let cp = ui.painter();
+            cp.rect_filled(card_rect, 8.0, c_card());
+            cp.rect_stroke(card_rect, 8.0, egui::Stroke::new(1.0, egui::Color32::from_rgb(38, 38, 47)), egui::StrokeKind::Inside);
+            cp.line_segment([egui::pos2(card_rect.left() + 10.0, card_rect.top() + 0.5), egui::pos2(card_rect.right() - 10.0, card_rect.top() + 0.5)], egui::Stroke::new(1.0, rgba(255, 255, 255, 14)));
+            let inner_left = card_rect.left() + 8.0;
+            let inner_w = (card_rect.width() - 16.0).max(40.0);
+            let voice_rect = egui::Rect::from_min_size(egui::pos2(inner_left, card_rect.top() + 8.0), egui::vec2(inner_w, 30.0));
             let mut og = self.config.output_gain_db;
-            let (ch, left) = mixer_strip(ui, srect, "mix_voice", "Голос (Out)", &mut og, -30.0, 12.0, 0.0, 0, self.config.voice_muted);
+            let (ch, left) = mixer_strip(ui, voice_rect, "mix_voice", "Голос (Out)", &mut og, -30.0, 12.0, 0.0, 0, self.config.voice_muted);
             if ch {
                 self.config.output_gain_db = og;
                 self.dirty = true;
@@ -488,27 +654,21 @@ impl VoiceApp {
                 self.config.voice_muted = !self.config.voice_muted;
                 self.touch();
             }
-        }
-        ui.add_space(6.0);
-        {
-            let (mrow, _mrow_resp) = ui.allocate_exact_size(egui::vec2(rect.width(), 24.0), egui::Sense::hover());
-            let mut mchild = ui.new_child(egui::UiBuilder::new().max_rect(mrow).layout(egui::Layout::left_to_right(egui::Align::Center)));
+            let crow = egui::Rect::from_min_size(egui::pos2(inner_left, card_rect.top() + 44.0), egui::vec2(inner_w, 22.0));
+            let mut mchild = ui.new_child(egui::UiBuilder::new().max_rect(crow).layout(egui::Layout::left_to_right(egui::Align::Center)));
             mchild.spacing_mut().item_spacing = egui::vec2(8.0, 0.0);
             mchild.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
-            let (icon_rect, _icon_resp) = mchild.allocate_exact_size(egui::vec2(22.0, 22.0), egui::Sense::hover());
+            let (icon_rect, _icon_resp) = mchild.allocate_exact_size(egui::vec2(20.0, 20.0), egui::Sense::hover());
             let mp = mchild.painter();
             line_icon(&mp, icon_rect.center(), 0, C_MUTED);
-            let combo_w = (mrow.width() - 30.0).min(300.0).max(60.0);
+            let combo_w = mchild.available_width().min(320.0).max(40.0);
             if device_combo(&mut mchild, "mix_monitor_dev", &mut self.config.monitor_device, &self.output_devices, "Наушники", "Прослушка: ", combo_w) {
                 self.needs_restart = true;
                 self.touch();
             }
-        }
-        ui.add_space(6.0);
-        {
-            let (srect, _srect_resp) = ui.allocate_exact_size(egui::vec2(rect.width(), 30.0), egui::Sense::hover());
+            let strip_rect = egui::Rect::from_min_size(egui::pos2(inner_left, card_rect.top() + 72.0), egui::vec2(inner_w, 28.0));
             let mut mg = self.config.monitor_gain_db;
-            let (ch, left) = mixer_strip(ui, srect, "mix_monitor", "Прослушка", &mut mg, -30.0, 12.0, 0.0, 1, self.config.monitor_enabled);
+            let (ch, left) = mixer_strip(ui, strip_rect, "mix_monitor", "Прослушка", &mut mg, -30.0, 12.0, 0.0, 1, self.config.monitor_enabled);
             if ch {
                 self.config.monitor_gain_db = mg;
                 self.dirty = true;
@@ -521,65 +681,15 @@ impl VoiceApp {
                 }
                 self.touch();
             }
-        }
-        ui.add_space(6.0);
-        {
-            let (srect, _srect_resp) = ui.allocate_exact_size(egui::vec2(rect.width(), 30.0), egui::Sense::hover());
+            let pad_rect = egui::Rect::from_min_size(egui::pos2(inner_left, card_rect.top() + 106.0), egui::vec2(inner_w, 30.0));
             let mut pg = self.soundpad.master_gain_db();
-            let (ch, left) = mixer_strip(ui, srect, "mix_pad", "Саундпад", &mut pg, -30.0, 18.0, 0.0, 2, false);
+            let pads_active = self.soundpad.total_active_voices() > 0;
+            let (ch, left) = mixer_strip(ui, pad_rect, "mix_pad", "Саундпад", &mut pg, -30.0, 18.0, 0.0, 2, pads_active);
             if ch {
                 self.soundpad.set_master_gain_db(pg);
             }
             if left {
                 self.soundpad.stop_all();
-            }
-        }
-        ui.add_space(6.0);
-        {
-            let (mrect, _mresp) = ui.allocate_exact_size(egui::vec2(rect.width(), 26.0), egui::Sense::hover());
-            let mut mchild = ui.new_child(egui::UiBuilder::new().max_rect(mrect).layout(egui::Layout::left_to_right(egui::Align::Center)));
-            mchild.spacing_mut().item_spacing = egui::vec2(8.0, 0.0);
-            let bw = ((mrect.width() - 16.0) / 3.0).max(52.0);
-            if glass_btn(&mut mchild, "MIC", egui::vec2(bw, 24.0), if self.config.voice_muted { 2 } else { 0 }, true).clicked() {
-                self.config.voice_muted = !self.config.voice_muted;
-                self.touch();
-            }
-            if glass_btn(&mut mchild, "PAD", egui::vec2(bw, 24.0), if self.config.pad_muted { 2 } else { 0 }, true).clicked() {
-                self.config.pad_muted = !self.config.pad_muted;
-                if self.config.pad_muted {
-                    self.soundpad.stop_all();
-                }
-                self.touch();
-            }
-            if glass_btn(&mut mchild, "■ ALL", egui::vec2(bw, 24.0), if self.config.voice_muted && self.config.pad_muted { 2 } else { 0 }, true).clicked() {
-                if self.config.voice_muted && self.config.pad_muted {
-                    self.config.voice_muted = false;
-                    self.config.pad_muted = false;
-                } else {
-                    self.config.voice_muted = true;
-                    self.config.pad_muted = true;
-                    self.soundpad.stop_all();
-                }
-                self.touch();
-            }
-        }
-        ui.add_space(6.0);
-        {
-            let mut autostart = self.autostart_tray;
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing = egui::vec2(8.0, 0.0);
-                module_switch(ui, &mut autostart);
-                let (lrect, _lr) = ui.allocate_exact_size(egui::vec2(280.0, 21.0), egui::Sense::hover());
-                ui.painter().with_clip_rect(lrect).text(lrect.left_center(), egui::Align2::LEFT_CENTER, "Запускать с Windows (в трей)", egui::FontId::proportional(12.5), C_WHITE);
-            });
-            if autostart != self.autostart_tray {
-                if set_autostart_in_tray(autostart) {
-                    self.autostart_tray = autostart;
-                    self.config.start_in_tray = autostart;
-                    self.touch();
-                } else {
-                    self.status_message = String::from("Не удалось изменить автозапуск Windows");
-                }
             }
         }
         self.soundpad_section(ui, rect);

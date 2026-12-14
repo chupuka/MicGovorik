@@ -174,7 +174,7 @@ impl Processor {
             x = self.pitch.process(x, p.pitch_enabled, p.pitch_semitones, p.pitch_mix);
             x = self.saturation.process(x, p.saturation_enabled, p.saturation_drive, p.saturation_mix);
             x = self.radio.process(x, p.radio_enabled, p.radio_drive, p.radio_mix, p.radio_noise);
-            x = self.synth.process(x, p.synth_enabled, p.synth_mode, p.synth_root);
+            x = self.synth.process(x, p.synth_enabled, p.synth_mode, p.synth_timbre, p.synth_root);
             x = self.distortion.process(x, p.distortion_enabled, p.distortion_mode, p.distortion_drive, p.distortion_mix);
             x = self.bitcrush.process(x, p.bitcrush_enabled, p.bitcrush_bits, p.bitcrush_downsample);
             x = self.ringmod.process(x, p.ringmod_enabled, p.ringmod_freq, p.ringmod_mix);
@@ -189,7 +189,7 @@ impl Processor {
         meters.agc_gain_db.store(self.agc.gain_db.to_bits(), Ordering::Relaxed);
         meters.noise_vad.store(self.rn.vad.to_bits(), Ordering::Relaxed);
         meters.gate_open.store(self.gate.open, Ordering::Relaxed);
-        self.synth.track();
+        self.synth.track(!p.gate_enabled || self.gate.open);
         meters.synth_freq.store(self.synth.freq().to_bits(), Ordering::Relaxed);
     }
 }
@@ -271,7 +271,7 @@ mod tests {
             assert_eq!(dist.process(x, false, 1.0, 0.8, 1.0), x);
             assert_eq!(crush.process(x, false, 4.0, 8.0), x);
             assert_eq!(ring.process(x, false, 440.0, 1.0), x);
-            assert_eq!(synth.process(x, false, 2.0, 0.0), x);
+            assert_eq!(synth.process(x, false, 2.0, 0.0, 0.0), x);
         }
     }
 

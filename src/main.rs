@@ -54,7 +54,7 @@ fn main() {
     let start_cfg = state::load_config();
     let start_hidden = std::env::args().any(|a| a == "--tray") || start_cfg.start_in_tray;
     let mut viewport = egui::ViewportBuilder::default()
-        .with_inner_size(if start_cfg.rack_open { [920.0, 620.0] } else { [460.0, 580.0] })
+        .with_inner_size(if start_cfg.rack_open { [940.0, 700.0] } else { [460.0, 640.0] })
         .with_min_inner_size([400.0, 520.0])
         .with_title("MICGOVORIK")
         .with_icon(egui::IconData { rgba: icon_rgba.into(), width: icon_w, height: icon_h })

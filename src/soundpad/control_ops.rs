@@ -225,6 +225,10 @@ impl PadControl {
         self.enqueue_rt(RtCommand::PreviewClip { clip });
     }
 
+    pub fn stop_preview(&self) {
+        self.enqueue_rt(RtCommand::StopPreview);
+    }
+
     pub fn play(&self, pad: usize) -> Result<(), String> {
         check_pad(pad)?;
         let (mode, choke_group, ready) = {

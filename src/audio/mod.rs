@@ -35,7 +35,7 @@ mod resample;
 mod streams;
 mod vban;
 
-pub use devices::{enumerate_devices, pick_vbcable_input};
+pub use devices::{enumerate_devices, is_vbcable_input_device, pick_vbcable_input};
 pub use engine::AudioEngine;
 pub use vban::{CONFIG_KEY as VBAN_CONFIG_KEY, DISPLAY_NAME as VBAN_DISPLAY_NAME};
 use resample::{InputResampler, ProAudioThreadGuard};

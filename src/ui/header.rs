@@ -2,6 +2,12 @@ use super::viz::{peak_update, vu_update};
 use super::theme::*;
 use super::*;
 
+fn open_vbcable_download() {
+    let _ = std::process::Command::new("rundll32")
+        .args(["url.dll,FileProtocolHandler", "https://vb-audio.com/Cable/"])
+        .spawn();
+}
+
 impl VoiceApp {
     pub(super) fn poll(&mut self, focused: bool) {
         let now = Instant::now();
@@ -97,7 +103,7 @@ impl VoiceApp {
     }
 
     pub(super) fn tray_mode(&self) -> u8 {
-        if self.config.bypass {
+        if self.config.bypass || self.config.voice_muted {
             1
         } else if self.config.radio_enabled || (self.config.pitch_enabled && self.config.pitch_semitones.abs() >= 3.0) {
             2
@@ -112,7 +118,7 @@ impl VoiceApp {
             self.last_tray_mode = mode;
             self.last_tray_bypass = self.config.bypass;
             if let Some(tray) = &mut self.tray {
-                tray.set_mode();
+                tray.set_mode(mode);
             }
         }
     }
@@ -271,13 +277,14 @@ impl VoiceApp {
         let inner = rect.shrink2(egui::vec2(10.0, 4.0));
         let width = inner.width();
         let scale = (width / 460.0).min(1.0);
-        let gap = 4.0 * scale;
-        let button_widths = [34.0 * scale, 44.0 * scale, 46.0 * scale, 76.0 * scale];
+        let gap = (4.0 * scale).max(6.0);
+        let button_widths = [34.0 * scale, 34.0 * scale, 52.0 * scale, 34.0 * scale, 34.0 * scale];
         let buttons_total: f32 = button_widths.iter().sum();
         let selector_width = ((width - buttons_total - 5.0 * gap) * 0.5).max(0.0);
         let mut dev_changed = false;
         let mut out_was_vban = false;
         let mut mon_clicked = false;
+        let mut gear_clicked = false;
         let mut rack_clicked = false;
         let mut tray_clicked = false;
         let mut close_clicked = false;
@@ -293,11 +300,13 @@ impl VoiceApp {
         x += selector_width + gap;
         let phones_rect = egui::Rect::from_min_size(egui::pos2(x, top_y), egui::vec2(button_widths[0], row_h));
         x += button_widths[0] + gap;
-        let rack_btn_rect = egui::Rect::from_min_size(egui::pos2(x, top_y), egui::vec2(button_widths[1], row_h));
+        let gear_rect = egui::Rect::from_min_size(egui::pos2(x, top_y), egui::vec2(button_widths[1], row_h));
         x += button_widths[1] + gap;
-        let tray_rect = egui::Rect::from_min_size(egui::pos2(x, top_y), egui::vec2(button_widths[2], row_h));
+        let rack_btn_rect = egui::Rect::from_min_size(egui::pos2(x, top_y), egui::vec2(button_widths[2], row_h));
         x += button_widths[2] + gap;
-        let close_rect = egui::Rect::from_min_size(egui::pos2(x, top_y), egui::vec2(button_widths[3], row_h));
+        let tray_rect = egui::Rect::from_min_size(egui::pos2(x, top_y), egui::vec2(button_widths[3], row_h));
+        x += button_widths[3] + gap;
+        let close_rect = egui::Rect::from_min_size(egui::pos2(x, top_y), egui::vec2(button_widths[4], row_h));
         clipped_cell(ui, input_rect, "header_input", |child| {
             child.spacing_mut().item_spacing = egui::vec2(7.0, 0.0);
             let (lrect, lr) = child.allocate_exact_size(egui::vec2(15.0, 15.0), egui::Sense::hover());
@@ -375,21 +384,47 @@ impl VoiceApp {
             let (rect, resp) = child.allocate_exact_size(phones_rect.size(), egui::Sense::click());
             let painter = child.painter();
             let fill = if mon_now {
-                rgba(94, 158, 255, 46)
+                egui::Color32::from_rgb(58, 18, 22)
             } else if resp.hovered() {
                 rgba(255, 255, 255, 26)
             } else {
                 rgba(255, 255, 255, 13)
             };
             painter.rect_filled(rect, 8.0, fill);
-            let stroke_col = if mon_now { egui::Color32::from_rgb(94, 158, 255) } else { rgba(255, 255, 255, 30) };
+            let stroke_col = if mon_now { egui::Color32::from_rgb(229, 57, 53) } else { rgba(255, 255, 255, 30) };
             painter.rect_stroke(rect, 8.0, egui::Stroke::new(1.0, stroke_col), egui::StrokeKind::Inside);
-            let icon_col = if mon_now { egui::Color32::from_rgb(168, 203, 255) } else { C_SOFT };
+            let icon_col = if mon_now { C_WHITE } else { C_SOFT };
             line_icon(&painter, rect.center(), 0, icon_col);
             resp.clone().on_hover_text("Прослушка в наушниках");
             resp.clicked()
         }) {
             mon_clicked = true;
+        }
+        if clipped_cell(ui, gear_rect, "header_gear", |child| {
+            let (rect, resp) = child.allocate_exact_size(gear_rect.size(), egui::Sense::click());
+            let painter = child.painter();
+            let open_now = self.settings_open;
+            let fill = if open_now {
+                egui::Color32::from_rgb(58, 18, 22)
+            } else if resp.hovered() {
+                rgba(255, 255, 255, 26)
+            } else {
+                rgba(255, 255, 255, 13)
+            };
+            painter.rect_filled(rect, 8.0, fill);
+            let stroke_col = if open_now { egui::Color32::from_rgb(229, 57, 53) } else { rgba(255, 255, 255, 30) };
+            painter.rect_stroke(rect, 8.0, egui::Stroke::new(1.0, stroke_col), egui::StrokeKind::Inside);
+            let icon_col = if open_now { C_WHITE } else { C_SOFT };
+            line_icon(&painter, rect.center(), 6, icon_col);
+            if !self.vbcable_available() {
+                let bp = egui::pos2(rect.right() - 5.0, rect.top() + 5.0);
+                painter.circle_filled(bp, 3.2, egui::Color32::from_rgb(24, 24, 30));
+                painter.circle_filled(bp, 2.4, egui::Color32::from_rgb(229, 57, 53));
+            }
+            resp.clone().on_hover_text("Настройки");
+            resp.clicked()
+        }) {
+            gear_clicked = true;
         }
         if clipped_cell(ui, rack_btn_rect, "header_rack", |child| {
             let clicked = glass_btn(child, "Рэк", rack_btn_rect.size(), if rack_now { 1 } else { 0 }, true)
@@ -441,6 +476,9 @@ impl VoiceApp {
             }
             self.touch();
         }
+        if gear_clicked {
+            self.settings_open = !self.settings_open;
+        }
         if mon_clicked {
             self.config.monitor_enabled = !self.config.monitor_enabled;
             self.engine.set_monitor_enabled(self.config.monitor_enabled);
@@ -453,7 +491,7 @@ impl VoiceApp {
             self.rack_open = !self.rack_open;
             self.config.rack_open = self.rack_open;
             self.dirty = true;
-            let sz = if self.rack_open { egui::vec2(920.0, 620.0) } else { egui::vec2(460.0, 580.0) };
+            let sz = if self.rack_open { egui::vec2(940.0, 700.0) } else { egui::vec2(460.0, 640.0) };
             ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(sz));
         }
         if tray_clicked {
@@ -466,6 +504,113 @@ impl VoiceApp {
             self.soundpad.flush_save();
             self.exit_requested = true;
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+        if self.settings_open && ui.ctx().input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.settings_open = false;
+        }
+        if self.settings_open {
+            let mut autostart = self.autostart_tray;
+            let probe_active = self.engine.probe_active();
+            let probe_done_now = self.engine.probe_done() && !probe_active;
+            let probe_text = if probe_done_now {
+                format!(
+                    "Raw {} кадров · пустых {} · модуляция 2 Гц {:.2} дБ{}",
+                    self.engine.probe_total_frames(),
+                    self.engine.probe_empty_frames(),
+                    self.engine.probe_modulation_db(),
+                    if self.engine.probe_error() { " · ошибка записи" } else { "" }
+                )
+            } else {
+                String::new()
+            };
+            let probe_label = if probe_active { "Запись raw-пробы…" } else { "Записать raw-пробу (5 сек)" };
+            let mut probe_req = false;
+            let mut close_req = false;
+            let mut download_req = false;
+            let mut refresh_req = false;
+            let vbcable_ok = self.vbcable_available();
+            let pop_x = (gear_rect.right() - 268.0).max(8.0);
+            egui::Area::new(egui::Id::NULL.with("header_settings"))
+                .order(egui::Order::Foreground)
+                .fixed_pos(egui::pos2(pop_x, gear_rect.bottom() + 6.0))
+                .show(ui.ctx(), |ui| {
+                    egui::Frame::new()
+                        .fill(rgba(21, 24, 33, 252))
+                        .stroke(egui::Stroke::new(1.0, rgba(255, 255, 255, 15)))
+                        .corner_radius(8.0)
+                        .inner_margin(egui::Margin::same(12))
+                        .show(ui, |ui| {
+                            ui.set_width(244.0);
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing = egui::vec2(8.0, 0.0);
+                                let (trect, _tr) = ui.allocate_exact_size(egui::vec2(212.0, 24.0), egui::Sense::hover());
+                                ui.painter().with_clip_rect(trect).text(trect.left_center(), egui::Align2::LEFT_CENTER, "Настройки", egui::FontId::proportional(13.0), C_WHITE);
+                                if glass_btn(ui, "×", egui::vec2(24.0, 24.0), 0, true).on_hover_text("Закрыть").clicked() {
+                                    close_req = true;
+                                }
+                            });
+                            ui.add_space(10.0);
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing = egui::vec2(8.0, 0.0);
+                                module_switch(ui, &mut autostart);
+                                let (lrect, _lr) = ui.allocate_exact_size(egui::vec2(196.0, 21.0), egui::Sense::hover());
+                                ui.painter().with_clip_rect(lrect).text(lrect.left_center(), egui::Align2::LEFT_CENTER, "Запускать с Windows (в трей)", egui::FontId::proportional(12.0), C_WHITE);
+                            });
+                            ui.add_space(10.0);
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing = egui::vec2(8.0, 0.0);
+                                let (srect, _sr) = ui.allocate_exact_size(egui::vec2(244.0, 20.0), egui::Sense::hover());
+                                let p = ui.painter();
+                                let dot_col = if vbcable_ok { egui::Color32::from_rgb(74, 222, 128) } else { egui::Color32::from_rgb(229, 57, 53) };
+                                p.circle_filled(egui::pos2(srect.left() + 5.0, srect.center().y), 3.5, dot_col);
+                                p.with_clip_rect(srect).text(egui::pos2(srect.left() + 15.0, srect.center().y), egui::Align2::LEFT_CENTER, if vbcable_ok { "VB-CABLE установлен" } else { "VB-CABLE не найден" }, egui::FontId::proportional(12.0), C_WHITE);
+                            });
+                            ui.add_space(6.0);
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing = egui::vec2(8.0, 0.0);
+                                if glass_btn(ui, "Скачать", egui::vec2(84.0, 26.0), 1, true).on_hover_text("Открыть https://vb-audio.com/Cable/").clicked() {
+                                    download_req = true;
+                                }
+                                if glass_btn(ui, "Обновить устройства", egui::vec2(152.0, 26.0), 0, true).on_hover_text("Пересканировать аудиоустройства").clicked() {
+                                    refresh_req = true;
+                                }
+                            });
+                            ui.add_space(12.0);
+                            if glass_btn(ui, probe_label, egui::vec2(244.0, 30.0), 0, !probe_active).clicked() {
+                                probe_req = true;
+                            }
+                            if probe_done_now {
+                                ui.add_space(6.0);
+                                let (prect, _pr) = ui.allocate_exact_size(egui::vec2(244.0, 30.0), egui::Sense::hover());
+                                ui.painter().with_clip_rect(prect).text(prect.left_center(), egui::Align2::LEFT_CENTER, truncate_chars(&probe_text, 52), egui::FontId::proportional(10.5), C_MUTED);
+                            }
+                            ui.add_space(10.0);
+                            if glass_btn(ui, "Закрыть", egui::vec2(244.0, 26.0), 0, true).clicked() {
+                                close_req = true;
+                            }
+                        });
+                });
+            if autostart != self.autostart_tray {
+                if set_autostart_in_tray(autostart) {
+                    self.autostart_tray = autostart;
+                    self.config.start_in_tray = autostart;
+                    self.touch();
+                } else {
+                    self.status_message = String::from("Не удалось изменить автозапуск Windows");
+                }
+            }
+            if download_req {
+                open_vbcable_download();
+            }
+            if refresh_req {
+                self.refresh_audio_devices();
+            }
+            if probe_req {
+                self.engine.start_probe();
+            }
+            if close_req {
+                self.settings_open = false;
+            }
         }
         if drag_resp.drag_started_by(egui::PointerButton::Primary) {
             ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);

@@ -6,6 +6,17 @@ pub(super) fn fmt_pad_duration(secs: f32) -> String {
     format!("{}:{:02}", t / 60, t % 60)
 }
 
+pub(super) fn short_hotkey(hk: &str) -> String {
+    hk.replace("ArrowDown", "\u{2193}")
+        .replace("ArrowUp", "\u{2191}")
+        .replace("ArrowLeft", "\u{2190}")
+        .replace("ArrowRight", "\u{2192}")
+        .replace("arrowdown", "\u{2193}")
+        .replace("arrowup", "\u{2191}")
+        .replace("arrowleft", "\u{2190}")
+        .replace("arrowright", "\u{2192}")
+}
+
 impl VoiceApp {
     pub(super) fn soundpad_section(&mut self, ui: &mut egui::Ui, rect: egui::Rect) {
         ui.add_space(12.0);
@@ -15,6 +26,7 @@ impl VoiceApp {
         let mut play_action: Option<usize> = None;
         let mut stop_action: Option<usize> = None;
         let mut ctx_open: Option<(usize, egui::Pos2)> = None;
+        let mut clear_action: Option<usize> = None;
         let mut open_myinst = false;
         {
             let (title_rect, _title_resp) = ui.allocate_exact_size(egui::vec2(rect.width(), 22.0), egui::Sense::hover());
@@ -66,8 +78,8 @@ impl VoiceApp {
         let (grid_rect, _grid_resp) = ui.allocate_exact_size(egui::vec2(rect.width(), grid_h), egui::Sense::hover());
         {
             let gp = ui.painter();
-            gp.rect_filled(grid_rect, 12.0, rgba(255, 255, 255, 8));
-            gp.rect_stroke(grid_rect, 12.0, egui::Stroke::new(1.0, rgba(255, 255, 255, 10)), egui::StrokeKind::Inside);
+            gp.rect_filled(grid_rect, 8.0, egui::Color32::from_rgb(16, 16, 20));
+            gp.rect_stroke(grid_rect, 8.0, egui::Stroke::new(1.0, egui::Color32::from_rgb(37, 37, 46)), egui::StrokeKind::Inside);
             let (files_hovered, pointer_inside) = ui.ctx().input(|i| (!i.raw.hovered_files.is_empty(), i.pointer.latest_pos().map(|p| grid_rect.contains(p)).unwrap_or(false)));
             if files_hovered && pointer_inside {
                 gp.rect_filled(grid_rect.shrink(1.0), 12.0, rgba(255, 255, 255, 10));
@@ -87,8 +99,21 @@ impl VoiceApp {
             self.sp_pad_rects[idx] = Some(trect);
             let snap = control.pad_snapshot(idx);
             let is_selected = idx == selected;
+            let pointer_hover = ui.ctx().input(|i| i.pointer.latest_pos().map(|p| trect.contains(p)).unwrap_or(false));
+            let clear_rect = egui::Rect::from_min_size(egui::pos2(trect.right() - 25.0, trect.top() + 4.0), egui::vec2(20.0, 20.0));
             let tile_resp = ui.interact(trect, ui.scope_id().with(("desk_tile", idx)), egui::Sense::click());
-            if tile_resp.secondary_clicked() {
+            let mut clear_clicked = false;
+            let mut clear_hovered = false;
+            if pointer_hover && snap.path.is_some() {
+                let cresp = ui.interact(clear_rect, ui.scope_id().with(("pad_clear", idx)), egui::Sense::click());
+                clear_clicked = cresp.clicked();
+                clear_hovered = cresp.hovered();
+                if clear_clicked {
+                    clear_action = Some(idx);
+                }
+            }
+            if clear_clicked {
+            } else if tile_resp.secondary_clicked() {
                 select_action = Some(idx);
                 ctx_open = Some((idx, egui::pos2(trect.left(), trect.bottom() + 6.0)));
             } else if tile_resp.clicked() {
@@ -100,73 +125,151 @@ impl VoiceApp {
                 }
             }
             let accent = egui::Color32::from_rgb(snap.color[0], snap.color[1], snap.color[2]);
-            let painter = ui.painter();
-            let is_empty_early = snap.path.is_none() && matches!(snap.status, PadStatus::Empty);
-            let fill = if is_empty_early { rgba(255, 255, 255, 5) } else if snap.playing { with_alpha(accent, 140) } else if tile_resp.hovered() { with_alpha(accent, 89) } else if is_selected { with_alpha(accent, 76) } else { with_alpha(accent, 51) };
-            painter.rect_filled(trect, 10.0, fill);
-            painter.rect_stroke(trect, 10.0, egui::Stroke::new(1.0, if is_empty_early { rgba(255, 255, 255, 8) } else if is_selected { rgba(255, 255, 255, 170) } else { rgba(255, 255, 255, 12) }), egui::StrokeKind::Inside);
-            if snap.playing {
-                painter.rect_stroke(trect.shrink(2.5), 8.0, egui::Stroke::new(2.0, with_alpha(accent, 220)), egui::StrokeKind::Inside);
-            }
+            let has_color = snap.color != [0, 0, 0];
             let is_empty_pad = snap.path.is_none() && matches!(snap.status, PadStatus::Empty);
+            let painter = ui.painter();
             if is_empty_pad {
-                let icon_text = if snap.icon.is_empty() { format!("{}", idx + 1) } else { snap.icon.clone() };
-                let nrect = egui::Rect::from_min_size(egui::pos2(trect.left() + 8.0, trect.top() + 6.0), egui::vec2(40.0, 16.0));
-                painter.with_clip_rect(nrect).text(nrect.left_center(), egui::Align2::LEFT_CENTER, icon_text, egui::FontId::proportional(12.0), rgba(255, 255, 255, 110));
-                painter.text(trect.center(), egui::Align2::CENTER_CENTER, "+", egui::FontId::proportional(20.0), rgba(255, 255, 255, 18));
+                painter.rect_filled(trect, 6.0, rgba(255, 255, 255, 5));
+                painter.rect_stroke(trect, 6.0, egui::Stroke::new(1.0, rgba(255, 255, 255, 12)), egui::StrokeKind::Inside);
             } else {
-                let name_text = if snap.icon.is_empty() { format!("{} {}", idx + 1, snap.name) } else { format!("{} {}", snap.icon, snap.name) };
-                let name_w = (tile_w - 46.0).max(24.0);
-                let wchars = (name_w / 6.2).max(4.0) as usize;
-                let nrect = egui::Rect::from_min_size(egui::pos2(trect.left() + 8.0, trect.top() + 5.0), egui::vec2(name_w, 15.0));
-                painter.with_clip_rect(nrect).text(nrect.left_center(), egui::Align2::LEFT_CENTER, truncate_chars(&name_text, wchars), egui::FontId::proportional(11.5), C_TEXT);
-                if tile_h < 54.0 {
-                    if let Some(secs) = snap.clip_seconds {
-                        let drect = egui::Rect::from_min_size(egui::pos2(trect.left() + 8.0, trect.bottom() - 24.0), egui::vec2(40.0, 12.0));
-                        painter.with_clip_rect(drect).text(drect.left_center(), egui::Align2::LEFT_CENTER, fmt_pad_duration(secs), egui::FontId::monospace(9.5), C_MUTED);
+                if snap.playing {
+                    let bloom_col = if has_color { accent } else { egui::Color32::from_rgb(255, 59, 48) };
+                    painter.rect_filled(trect.expand(6.0), 12.0, with_alpha(bloom_col, 14));
+                    painter.rect_filled(trect.expand(3.0), 10.0, with_alpha(bloom_col, 26));
+                }
+                painter.rect_filled(trect, 6.0, egui::Color32::from_rgb(24, 24, 32));
+                {
+                    let t = self.aurora_phase as f32;
+                    let playing = snap.playing;
+                    let amp: f32 = if playing { 0.16 } else { 0.07 };
+                    let base_alpha: u8 = if playing { 242 } else if tile_resp.hovered() { 218 } else if is_selected { 206 } else { 188 };
+                    let dark = if has_color { mixc(accent, egui::Color32::BLACK, 0.62) } else { egui::Color32::from_rgb(24, 24, 32) };
+                    let mid = if has_color { mixc(accent, egui::Color32::BLACK, 0.28) } else { egui::Color32::from_rgb(61, 17, 22) };
+                    let bright = if has_color { accent } else { egui::Color32::from_rgb(229, 57, 53) };
+                    let rad = 6.0f32;
+                    let n = 6usize;
+                    let mut mesh = egui::epaint::Mesh::default();
+                    mesh.vertices.reserve(n * n);
+                    for iy in 0..n {
+                        for ix in 0..n {
+                            let u = (ix as f32) / ((n - 1) as f32);
+                            let v = (iy as f32) / ((n - 1) as f32);
+                            let wu = u + amp * (v * 6.283 + t * 0.6).sin();
+                            let wv = v + amp * (u * 6.283 - t * 0.5).cos();
+                            let flow = 0.5 + 0.5 * (wu * 7.0 + 1.6 * (wv * 5.0 + t * 0.4).sin()).sin();
+                            let mut col = mixc(dark, mid, flow);
+                            if playing {
+                                col = mixc(col, bright, 0.18 + 0.42 * flow);
+                            }
+                            col = mixc(col, egui::Color32::from_rgb(24, 24, 32), (1.0 - v) * 0.22);
+                            let x = trect.left() + u * trect.width();
+                            let y = trect.top() + v * trect.height();
+                            let cx = x.clamp(trect.left() + rad, trect.right() - rad);
+                            let cyv = y.clamp(trect.top() + rad, trect.bottom() - rad);
+                            let dx = x - cx;
+                            let dy = y - cyv;
+                            let d = (dx * dx + dy * dy).sqrt();
+                            let pos = if d > rad && d > 0.001 {
+                                egui::pos2(cx + dx / d * rad, cyv + dy / d * rad)
+                            } else {
+                                egui::pos2(x, y)
+                            };
+                            mesh.vertices.push(egui::epaint::Vertex { pos, uv: egui::Pos2::ZERO, color: with_alpha(col, base_alpha) });
+                        }
+                    }
+                    mesh.indices.reserve((n - 1) * (n - 1) * 6);
+                    for iy in 0..n - 1 {
+                        for ix in 0..n - 1 {
+                            let a = (iy * n + ix) as u32;
+                            let b = a + 1;
+                            let c = a + (n as u32);
+                            let d = c + 1;
+                            mesh.indices.extend_from_slice(&[a, b, c, b, d, c]);
+                        }
+                    }
+                    painter.add(egui::Shape::Mesh(mesh.into()));
+                }
+                painter.line_segment([egui::pos2(trect.left() + 8.0, trect.top() + 0.5), egui::pos2(trect.right() - 8.0, trect.top() + 0.5)], egui::Stroke::new(1.0, rgba(255, 255, 255, 14)));
+                let frame_col = if snap.playing {
+                    if has_color { with_alpha(accent, 220) } else { egui::Color32::from_rgb(229, 57, 53) }
+                } else if is_selected {
+                    rgba(255, 255, 255, 170)
+                } else if has_color {
+                    with_alpha(accent, 150)
+                } else {
+                    rgba(255, 255, 255, 16)
+                };
+                if snap.playing {
+                    painter.rect_stroke(trect.shrink(1.0), 5.0, egui::Stroke::new(3.0, with_alpha(frame_col, 60)), egui::StrokeKind::Inside);
+                }
+                painter.rect_stroke(trect, 6.0, egui::Stroke::new(1.0, frame_col), egui::StrokeKind::Inside);
+            }
+            let num_rect = egui::Rect::from_min_size(egui::pos2(trect.left() + 8.0, trect.top() + 4.0), egui::vec2(24.0, 14.0));
+            let num_col = if is_empty_pad { rgba(255, 255, 255, 110) } else { rgba(255, 255, 255, 180) };
+            painter.with_clip_rect(num_rect).text(num_rect.left_center(), egui::Align2::LEFT_CENTER, format!("{}", snap.index + 1), egui::FontId::monospace(10.5), num_col);
+            let hk_opt = control.pad_hotkey(HotkeyTarget::Pad(idx));
+            if !(pointer_hover && snap.path.is_some()) {
+                let mut badge_text = String::new();
+                if snap.choke_group > 0 {
+                    badge_text.push_str(&format!("G{}", snap.choke_group));
+                }
+                if let Some(hk) = &hk_opt {
+                    if !badge_text.is_empty() {
+                        badge_text.push_str(" \u{00b7} ");
+                    }
+                    badge_text.push_str(&short_hotkey(hk));
+                }
+                if !badge_text.is_empty() {
+                    let max_w = (tile_w * 0.62).max(24.0);
+                    let bw2 = ((badge_text.chars().count() as f32) * 6.0 + 10.0).clamp(18.0, max_w);
+                    let badge = egui::Rect::from_min_size(egui::pos2(trect.right() - 8.0 - bw2, trect.top() + 4.0), egui::vec2(bw2, 14.0));
+                    painter.rect_filled(badge, 7.0, rgba(10, 12, 18, 105));
+                    let fit = (((bw2 - 8.0) / 6.0) as usize).max(1);
+                    painter.with_clip_rect(badge.shrink(2.0)).text(badge.center(), egui::Align2::CENTER_CENTER, truncate_chars(&badge_text, fit), egui::FontId::monospace(9.0), C_SOFT);
+                }
+            }
+            let center_y = trect.center().y;
+            let center_rect = egui::Rect::from_min_max(egui::pos2(trect.left() + 8.0, center_y - 8.0), egui::pos2(trect.right() - 8.0, center_y + 8.0));
+            if is_empty_pad {
+                let cp = painter.with_clip_rect(center_rect);
+                cp.text(center_rect.center(), egui::Align2::CENTER_CENTER, "+", egui::FontId::proportional(20.0), rgba(255, 255, 255, 36));
+            } else {
+                let name_text = if snap.icon.is_empty() { snap.name.clone() } else { format!("{} {}", snap.icon, snap.name) };
+                let name_col = if snap.playing || is_selected { egui::Color32::WHITE } else { C_TEXT };
+                let cp = painter.with_clip_rect(center_rect);
+                cp.text(center_rect.center(), egui::Align2::CENTER_CENTER, truncate_chars(&name_text, ((center_rect.width() / 6.4) as usize).max(4)), egui::FontId::proportional(12.0), name_col);
+                if tile_h >= 56.0 {
+                    let status_opt: Option<(String, egui::Color32)> = match &snap.status {
+                        PadStatus::Loading => Some((String::from("Загрузка…"), C_AMBER)),
+                        PadStatus::Failed(msg) => Some((truncate_chars(msg, 18), C_RED)),
+                        _ => None,
+                    };
+                    if let Some((status_text, status_color)) = status_opt {
+                        let srect = egui::Rect::from_min_size(egui::pos2(trect.right() - 96.0, trect.bottom() - 17.0), egui::vec2(88.0, 12.0));
+                        painter.with_clip_rect(srect).text(srect.right_center(), egui::Align2::RIGHT_CENTER, status_text, egui::FontId::proportional(9.5), status_color);
                     }
                 }
-                if tile_h >= 54.0 {
-                    let (status_text, status_color) = match &snap.status {
-                        PadStatus::Empty => (String::from("Пустой"), C_MUTED),
-                        PadStatus::Loading => (String::from("Загрузка…"), C_AMBER),
-                        PadStatus::Ready => {
-                            let secs = snap.clip_seconds.map(|s| format!("Готово · {}", fmt_pad_duration(s))).unwrap_or_else(|| String::from("Готово"));
-                            (secs, C_MINT)
-                        }
-                        PadStatus::Failed(msg) => (truncate_chars(msg, 26), C_RED),
-                    };
-                    let srect2 = egui::Rect::from_min_size(egui::pos2(trect.left() + 8.0, trect.top() + 22.0), egui::vec2(tile_w - 16.0, 13.0));
-                    painter.with_clip_rect(srect2).text(srect2.left_center(), egui::Align2::LEFT_CENTER, status_text, egui::FontId::proportional(10.0), status_color);
-                    let mode_text = if snap.mode == PlayMode::Restart { "Restart" } else { "Overlay" };
-                    let mrect2 = egui::Rect::from_min_size(egui::pos2(trect.left() + 8.0, trect.top() + 37.0), egui::vec2(tile_w - 16.0, 12.0));
-                    painter.with_clip_rect(mrect2).text(mrect2.left_center(), egui::Align2::LEFT_CENTER, format!("{} · {:+.0} dB", mode_text, snap.gain_db), egui::FontId::monospace(9.5), C_MUTED);
-                }
             }
-            if snap.choke_group > 0 {
-                let gbadge = egui::Rect::from_min_size(egui::pos2(trect.right() - 34.0, trect.top() + 6.0), egui::vec2(28.0, 14.0));
-                painter.rect_filled(gbadge, 7.0, rgba(56, 189, 248, 46));
-                painter.with_clip_rect(gbadge).text(gbadge.center(), egui::Align2::CENTER_CENTER, format!("G{}", snap.choke_group), egui::FontId::monospace(9.0), C_TEXT);
+            if let Some(secs) = snap.clip_seconds {
+                let drect = egui::Rect::from_min_size(egui::pos2(trect.left() + 8.0, trect.bottom() - 17.0), egui::vec2(42.0, 12.0));
+                painter.with_clip_rect(drect).text(drect.left_center(), egui::Align2::LEFT_CENTER, fmt_pad_duration(secs), egui::FontId::monospace(9.5), egui::Color32::from_rgb(212, 212, 222));
             }
-            let hk_opt = control.pad_hotkey(HotkeyTarget::Pad(idx));
-            if let Some(hk) = &hk_opt {
-                let bw2 = ((hk.chars().count() as f32) * 6.0 + 14.0).clamp(26.0, 110.0);
-                let badge = egui::Rect::from_min_size(egui::pos2(trect.right() - 6.0 - bw2, trect.bottom() - 22.0), egui::vec2(bw2, 15.0));
-                painter.rect_filled(badge, 7.5, rgba(255, 255, 255, 18));
-                painter.with_clip_rect(badge).text(badge.center(), egui::Align2::CENTER_CENTER, truncate_chars(hk, 12), egui::FontId::monospace(9.0), C_SOFT);
-            } else if idx < 9 && tile_h >= 54.0 {
-                let nrect = egui::Rect::from_min_size(egui::pos2(trect.right() - 48.0, trect.bottom() - 20.0), egui::vec2(42.0, 12.0));
-                painter.with_clip_rect(nrect).text(nrect.right_center(), egui::Align2::RIGHT_CENTER, format!("NUM {}", snap.index + 1), egui::FontId::monospace(8.5), C_MUTED);
-            }
-            if snap.playing || snap.progress > 0.0 || matches!(snap.status, PadStatus::Loading) {
-                let bar = egui::Rect::from_min_size(egui::pos2(trect.left() + 8.0, trect.bottom() - 11.0), egui::vec2(tile_w - 16.0, 4.0));
-                painter.rect_filled(bar, 2.0, rgba(255, 255, 255, 14));
+            if snap.playing || snap.progress > 0.0 {
+                let bar = egui::Rect::from_min_size(egui::pos2(trect.left() + 7.0, trect.bottom() - 3.0), egui::vec2((tile_w - 14.0).max(10.0), 3.0));
+                painter.rect_filled(bar, 1.5, rgba(255, 255, 255, 22));
                 let fw = bar.width() * snap.progress.clamp(0.0, 1.0);
                 if fw > 2.0 {
-                    painter.rect_filled(egui::Rect::from_min_size(bar.min, egui::vec2(fw, 4.0)), 2.0, accent);
+                    let bar_col = if has_color { mixc(accent, egui::Color32::WHITE, 0.35) } else { egui::Color32::from_rgb(255, 59, 48) };
+                    painter.rect_filled(egui::Rect::from_min_size(bar.min, egui::vec2(fw, 3.0)), 1.5, bar_col);
                 }
             }
-            if tile_resp.hovered() { let hover_text = {
+            if pointer_hover && snap.path.is_some() {
+                let cfill = if clear_hovered { rgba(248, 113, 113, 220) } else { rgba(10, 12, 18, 150) };
+                painter.rect_filled(clear_rect, 6.0, cfill);
+                painter.rect_stroke(clear_rect, 6.0, egui::Stroke::new(1.0, rgba(255, 255, 255, 30)), egui::StrokeKind::Inside);
+                painter.text(clear_rect.center(), egui::Align2::CENTER_CENTER, "\u{00d7}", egui::FontId::proportional(13.0), egui::Color32::WHITE);
+            }
+            if tile_resp.hovered() && !clear_clicked {
                 let path_text = snap.path.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| String::from("файл не назначен"));
                 let status_full = match &snap.status {
                     PadStatus::Empty => String::from("Пустой"),
@@ -174,9 +277,13 @@ impl VoiceApp {
                     PadStatus::Ready => String::from("Готово"),
                     PadStatus::Failed(msg) => msg.clone(),
                 };
-                format!("Пэд {} · {}\n{}\nХоткей: {}\n{}\nКлик — играть/стоп · ПКМ — настройки", idx + 1, snap.name, status_full, snap.hotkey.clone().unwrap_or_else(|| String::from("нет")), path_text)
-            };
-            tile_resp.on_hover_text(hover_text); }
+                tile_resp.on_hover_text(format!("Пэд {} · {}\n{}\nХоткей: {}\n{}\nКлик — играть/стоп · ПКМ — настройки", idx + 1, snap.name, status_full, snap.hotkey.clone().unwrap_or_else(|| String::from("нет")), path_text));
+            }
+        }
+        if let Some(idx) = clear_action {
+            if let Err(e) = control.clear_pad(idx) {
+                self.sp_message = e;
+            }
         }
         if let Some(idx) = select_action {
             self.select_sp_pad(idx);

@@ -2,8 +2,7 @@ use cpal::traits::{DeviceTrait, HostTrait};
 use cpal::{SampleFormat, StreamConfig};
 
 pub fn is_vbcable_input_device(name: &str) -> bool {
-    let n = name.trim();
-    n == "CABLE Input" || n.starts_with("CABLE Input (")
+    name.to_lowercase().contains("cable input")
 }
 
 pub fn pick_vbcable_input(outputs: &[String]) -> Option<String> {

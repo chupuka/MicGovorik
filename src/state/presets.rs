@@ -84,17 +84,6 @@ pub fn factory_presets() -> Vec<(&'static str, Config, PresetCategory)> {
     radiya.comp_threshold_db = -14.0; radiya.comp_ratio = 6.0;
     radiya.comp_attack_ms = 3.0; radiya.comp_release_ms = 120.0; radiya.comp_makeup_db = 6.0;
     radiya.agc_enabled = false;
-    let mut megafon = Config::default();
-    megafon.hp_freq = 120.0;
-    megafon.low_shelf_gain_db = -10.0;
-    megafon.lowmid_enabled = false;
-    megafon.mid_gain_db = 6.5;
-    megafon.presence_enabled = true; megafon.presence_freq = 3500.0; megafon.presence_gain_db = 3.5;
-    megafon.high_shelf_gain_db = -8.0;
-    megafon.saturation_enabled = true; megafon.saturation_drive = 0.55; megafon.saturation_mix = 0.8;
-    megafon.comp_threshold_db = -14.0; megafon.comp_ratio = 8.0;
-    megafon.comp_attack_ms = 3.0; megafon.comp_release_ms = 120.0; megafon.comp_makeup_db = 8.0;
-    megafon.agc_enabled = false;
     let mut demon = Config::default();
     demon.pitch_enabled = true; demon.pitch_semitones = -5.0; demon.pitch_mix = 1.0;
     demon.low_shelf_gain_db = 4.0;
@@ -117,16 +106,6 @@ pub fn factory_presets() -> Vec<(&'static str, Config, PresetCategory)> {
     stadion.presence_enabled = true; stadion.presence_freq = 3500.0; stadion.presence_gain_db = 2.0;
     stadion.reverb_enabled = true; stadion.reverb_room_size = 0.7; stadion.reverb_damping = 0.5; stadion.reverb_mix = 0.38;
     stadion.comp_ratio = 3.0; stadion.comp_makeup_db = 2.0;
-    let mut peregruz = Config::default();
-    peregruz.low_shelf_gain_db = -2.0;
-    peregruz.lowmid_enabled = false;
-    peregruz.mid_gain_db = 1.0;
-    peregruz.presence_enabled = true; peregruz.presence_freq = 3500.0; peregruz.presence_gain_db = 2.0;
-    peregruz.high_shelf_gain_db = -2.0;
-    peregruz.saturation_enabled = true; peregruz.saturation_drive = 0.85; peregruz.saturation_mix = 0.9;
-    peregruz.comp_threshold_db = -12.0; peregruz.comp_ratio = 10.0;
-    peregruz.comp_attack_ms = 2.0; peregruz.comp_release_ms = 100.0; peregruz.comp_makeup_db = 10.0;
-    peregruz.agc_enabled = false;
     let mut autotune_lead = Config::default();
     autotune_lead.synth_enabled = true;
     autotune_lead.synth_mode = 1.0;
@@ -138,7 +117,8 @@ pub fn factory_presets() -> Vec<(&'static str, Config, PresetCategory)> {
     autotune_lead.comp_makeup_db = 2.0;
     let mut eightbit_synth = Config::default();
     eightbit_synth.synth_enabled = true;
-    eightbit_synth.synth_mode = 3.0;
+    eightbit_synth.synth_mode = 2.0;
+    eightbit_synth.synth_timbre = 3.0;
     eightbit_synth.bitcrush_enabled = true;
     eightbit_synth.bitcrush_bits = 8.0;
     eightbit_synth.bitcrush_downsample = 4.0;
@@ -167,6 +147,19 @@ pub fn factory_presets() -> Vec<(&'static str, Config, PresetCategory)> {
     hell_foldback.comp_ratio = 6.0;
     hell_foldback.comp_makeup_db = 4.0;
     hell_foldback.agc_enabled = false;
+    let mut kiborg = Config::default();
+    kiborg.low_shelf_gain_db = -2.0;
+    kiborg.lowmid_enabled = true; kiborg.lowmid_freq = 250.0; kiborg.lowmid_gain_db = -3.0;
+    kiborg.mid_gain_db = 2.0;
+    kiborg.presence_enabled = true; kiborg.presence_freq = 3500.0; kiborg.presence_gain_db = 1.0;
+    kiborg.high_shelf_gain_db = -4.0;
+    kiborg.distortion_enabled = true; kiborg.distortion_mode = 2.0;
+    kiborg.distortion_drive = 0.6; kiborg.distortion_mix = 0.45;
+    kiborg.bitcrush_enabled = true; kiborg.bitcrush_bits = 10.0; kiborg.bitcrush_downsample = 2.0;
+    kiborg.ringmod_enabled = true; kiborg.ringmod_freq = 75.0; kiborg.ringmod_mix = 0.4;
+    kiborg.synth_enabled = true; kiborg.synth_mode = 4.0; kiborg.synth_root = 0.0;
+    kiborg.comp_ratio = 5.0; kiborg.comp_makeup_db = 4.0;
+    kiborg.agc_enabled = false;
     let mut presets = vec![
         ("Ровный", rovny, PresetCategory::Voice),
         ("Диктор", dictor, PresetCategory::Voice),
@@ -174,14 +167,13 @@ pub fn factory_presets() -> Vec<(&'static str, Config, PresetCategory)> {
         ("Чёткий", chetky, PresetCategory::Voice),
         ("Ночной", nochnoy, PresetCategory::Voice),
         ("Рация", radiya, PresetCategory::Fun),
-        ("Мегафон", megafon, PresetCategory::Fun),
         ("Демон", demon, PresetCategory::Fun),
         ("Гелий", geliy, PresetCategory::Fun),
         ("Стадион", stadion, PresetCategory::Fun),
-        ("Перегруз", peregruz, PresetCategory::Fun),
         ("Auto-Tune Lead", autotune_lead, PresetCategory::Fun),
         ("8-Bit Synth", eightbit_synth, PresetCategory::Fun),
         ("Hell Foldback", hell_foldback, PresetCategory::Fun),
+        ("Киборг", kiborg, PresetCategory::Fun),
     ];
     for (_, cfg, _) in &mut presets {
         if !cfg.pitch_enabled {

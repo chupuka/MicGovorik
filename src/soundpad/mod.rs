@@ -233,4 +233,5 @@ pub enum RtCommand {
     StopPad { pad: usize, pad_gen: u64 },
     StopAll { stop_gen: u64 },
     PreviewClip { clip: Arc<Vec<f32>> },
+    StopPreview,
 }

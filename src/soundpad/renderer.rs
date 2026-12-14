@@ -59,11 +59,12 @@ struct Voice {
     choke_group: u8,
     fade_out: u32,
     finished: bool,
+    is_preview: bool,
 }
 
 impl Voice {
     fn empty() -> Self {
-        Self { clip: None, pos: 0, pad: 0, tick: 0, pad_gen: 0, stop_gen: 0, choke_group: 0, fade_out: 0, finished: false }
+        Self { clip: None, pos: 0, pad: 0, tick: 0, pad_gen: 0, stop_gen: 0, choke_group: 0, fade_out: 0, finished: false, is_preview: false }
     }
 }
 
@@ -158,6 +159,14 @@ impl PadRenderer {
         }
     }
 
+    fn kill_preview_voices(&mut self) {
+        for i in 0..MAX_VOICES {
+            if self.voices[i].clip.is_some() && self.voices[i].is_preview {
+                let _ = self.release_voice(i);
+            }
+        }
+    }
+
     fn try_store_pending(&mut self, pad: usize, clip: Arc<Vec<f32>>) -> Result<(), Arc<Vec<f32>>> {
         if let Some(old) = self.pending[pad].take() {
             match old {
@@ -245,8 +254,7 @@ impl PadRenderer {
                 if clip.is_empty() {
                     return Ok(());
                 }
-                let pad = PAD_COUNT - 1;
-                self.kill_pad_voices(pad);
+                self.kill_preview_voices();
                 let mut selected: Option<usize> = None;
                 for (i, voice) in self.voices.iter().enumerate() {
                     if voice.clip.is_none() {
@@ -261,14 +269,19 @@ impl PadRenderer {
                 self.voices[index] = Voice {
                     clip: Some(clip),
                     pos: 0,
-                    pad,
+                    pad: PAD_COUNT,
                     tick: self.tick,
-                    pad_gen: self.rt.pad_generation(pad),
+                    pad_gen: 0,
                     stop_gen: self.rt.stop_generation(),
                     choke_group: 0,
                     fade_out: 0,
                     finished: false,
+                    is_preview: true,
                 };
+                Ok(())
+            }
+            RtCommand::StopPreview => {
+                self.kill_preview_voices();
                 Ok(())
             }
             RtCommand::StopAll { stop_gen } => {
@@ -380,6 +393,7 @@ impl PadRenderer {
             choke_group,
             fade_out: 0,
             finished: false,
+            is_preview: false,
         };
     }
 
@@ -436,7 +450,7 @@ impl PadRenderer {
             let mut best_tick = 0u64;
             let mut progress = 0.0f32;
             for voice in self.voices.iter() {
-                if voice.clip.is_some() && !voice.finished && voice.pad == pad {
+                if voice.clip.is_some() && !voice.finished && !voice.is_preview && voice.pad == pad {
                     count += 1;
                     if voice.tick >= best_tick {
                         best_tick = voice.tick;
@@ -475,7 +489,7 @@ impl PadRenderer {
             if voice.finished || clip.is_empty() {
                 continue;
             }
-            let gain = gains[voice.pad];
+            let gain = if voice.is_preview { master } else { gains[voice.pad] };
             let start = voice.pos.min(clip.len());
             let n = out.len().min(clip.len() - start);
             let fading = voice.fade_out > 0;

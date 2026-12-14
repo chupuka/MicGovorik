@@ -52,6 +52,10 @@ impl FftAnalyzer {
             .collect()
     }
 
+    pub(super) fn peaks_levels(&self) -> &[f32] {
+        &self.peaks
+    }
+
     pub(super) fn process_with_scratch(&mut self, samples: &[f32], sample_rate: u32, dt: f32) {
         if sample_rate != self.sample_rate {
             self.sample_rate = sample_rate;
@@ -119,88 +123,85 @@ pub(super) fn vu_update(cur: f32, peak_db: f32, dt: f32) -> f32 {
     let v = if peak_db > decayed { peak_db } else { decayed };
     v.clamp(-60.0, 0.0)
 }
-fn smooth_bars(src: &[f32]) -> [f32; 56] {
-    let mut a = [0.0f32; 56];
-    for i in 0..56.min(src.len()) {
-        a[i] = src[i].clamp(0.0, 1.0);
-    }
-    for _ in 0..2 {
-        let mut b = a;
-        for i in 0usize..56 {
-            let p = a[i.saturating_sub(1)];
-            let nx = a[(i + 1).min(55)];
-            b[i] = 0.25 * p + 0.5 * a[i] + 0.25 * nx;
-        }
-        a = b;
-    }
-    a
-}
-
-pub(super) fn draw_silk_spectrum(painter: &egui::Painter, rect: egui::Rect, levels: &[f32], in_levels: &[f32], dim: f32, gr_db: f32, alpha_scale: f32) {
-    if rect.height() < 14.0 || rect.width() < 30.0 {
+pub(super) fn draw_studio_spectrum(painter: &egui::Painter, rect: egui::Rect, levels: &[f32], _peaks: &[f32], dim: f32) {
+    if rect.height() < 24.0 || rect.width() < 60.0 {
         return;
     }
-    let sm = smooth_bars(levels);
-    let sm_in = smooth_bars(in_levels);
-    let x0 = rect.left() + 4.0;
-    let w = rect.width() - 8.0;
-    let bottom = rect.bottom() - 4.0;
-    let top = rect.top() + 6.0;
-    let usable = (bottom - top).max(10.0);
-    let pt = |i: usize, arr: &[f32; 56]| -> egui::Pos2 {
-        let ci = i.min(55);
-        egui::pos2(x0 + w * (ci as f32) / 55.0, bottom - arr[ci].clamp(0.0, 1.0) * usable * 0.94 - 1.0)
-    };
     let dim = dim.clamp(0.15, 1.0);
-    let a_fill = ((95.0 * dim * alpha_scale) as u8).max(1);
-    let slices = 6usize;
-    for i in 0..55 {
-        let p0 = pt(i, &sm);
-        let p1 = pt(i + 1, &sm);
-        let step_w = (p1.x - p0.x).max(0.5);
-        let top_y = p0.y.min(p1.y);
-        let h = (bottom - top_y).max(1.0);
-        let seg_h = h / (slices as f32);
-        for s in 0..slices {
-            let frac = (s as f32) / (slices as f32);
-            let alpha = (f32::from(a_fill) * (1.0 - frac * 0.85)) as u8;
-            let y = top_y + seg_h * (s as f32);
-            painter.rect_filled(egui::Rect::from_min_size(egui::pos2(p0.x, y), egui::vec2(step_w + 0.7, seg_h + 0.7)), 0.0, egui::Color32::from_rgba_unmultiplied(94, 158, 255, alpha));
+    let plot_left = rect.left() + 6.0;
+    let plot_right = rect.right() - 6.0;
+    let plot_top = rect.top() + 4.0;
+    let plot_bottom = rect.bottom() - 12.0;
+    let plot_w = (plot_right - plot_left).max(20.0);
+    let plot_h = (plot_bottom - plot_top).max(12.0);
+    for frac in [0.34f32, 0.67] {
+        let y = plot_bottom - frac * plot_h;
+        painter.line_segment([egui::pos2(plot_left, y), egui::pos2(plot_right, y)], egui::Stroke::new(1.0, rgba(255, 255, 255, 14)));
+    }
+    let freq_t = |f: f32| -> f32 { ((f / 60.0).ln() / (16000.0f32 / 60.0).ln()).clamp(0.0, 1.0) };
+    for (f, label) in [(100.0f32, "100"), (1000.0, "1k"), (10000.0, "10k")] {
+        let x = plot_left + freq_t(f) * plot_w;
+        painter.with_clip_rect(rect.expand(6.0)).text(egui::pos2(x, rect.bottom() + 1.5), egui::Align2::CENTER_BOTTOM, label, egui::FontId::monospace(8.0), C_MUTED);
+    }
+    let bars = 32usize;
+    let mut shaped: [f32; 32] = [0.0; 32];
+    for i in 0..bars {
+        let start = i * 56 / bars;
+        let end = (((i + 1) * 56) / bars).max(start + 1);
+        let mut v = 0.0f32;
+        for j in start..end.min(levels.len()) {
+            if levels[j] > v {
+                v = levels[j];
+            }
+        }
+        shaped[i] = (v.clamp(0.0, 1.0).powf(0.7) * 1.18).clamp(0.0, 1.0);
+    }
+    let mut smooth: [f32; 32] = [0.0; 32];
+    for i in 0..bars {
+        let p = shaped[i.saturating_sub(1)];
+        let n = shaped[(i + 1).min(bars - 1)];
+        smooth[i] = 0.25 * p + 0.5 * shaped[i] + 0.25 * n;
+    }
+    let mut pts: Vec<egui::Pos2> = Vec::with_capacity(bars + 2);
+    pts.push(egui::pos2(plot_left, plot_bottom - smooth[0] * plot_h));
+    for i in 0..bars {
+        let x = plot_left + ((i as f32) + 0.5) / (bars as f32) * plot_w;
+        pts.push(egui::pos2(x, plot_bottom - smooth[i] * plot_h));
+    }
+    pts.push(egui::pos2(plot_right, plot_bottom - smooth[bars - 1] * plot_h));
+    for i in 0..pts.len() - 1 {
+        let p0 = pts[i];
+        let p1 = pts[i + 1];
+        let cy = (p0.y + p1.y) * 0.5;
+        let h = (plot_bottom - cy).max(1.0);
+        let segs = 4usize;
+        let seg_h = h / (segs as f32);
+        for s in 0..segs {
+            let d = (s as f32) / (segs as f32);
+            let alpha = (((80.0 * (1.0 - d) + 5.0 * d) * dim) as u8).max(1);
+            painter.rect_filled(egui::Rect::from_min_size(egui::pos2(p0.x, cy + seg_h * (s as f32)), egui::vec2((p1.x - p0.x) + 0.7, seg_h + 0.6)), 0.5, rgba(229, 57, 53, alpha));
         }
     }
-    let gr_mix = if gr_db < -1.0 { ((-gr_db) / 12.0).clamp(0.0, 1.0) } else { 0.0 };
-    for i in 0..55 {
-        let p0 = pt(i, &sm);
-        let p1 = pt(i + 1, &sm);
-        let lvl = sm[i].max(sm[(i + 1).min(55)]).clamp(0.0, 1.0);
-        let warm = gr_mix * lvl;
-        let base = egui::Color32::from_rgb(232, 240, 255);
-        let warm_col = egui::Color32::from_rgb(255, 176, 120);
-        let mixed = mixc(base, warm_col, warm);
-        let main_a = (255.0 * dim * alpha_scale) as u8;
-        let col = egui::Color32::from_rgba_unmultiplied(mixed.r(), mixed.g(), mixed.b(), main_a);
-        painter.line_segment([p0, p1], egui::Stroke::new(6.0, with_alpha(col, ((f32::from(main_a) * 0.32) as u8).max(1))));
-        painter.line_segment([p0, p1], egui::Stroke::new(2.0, col));
-        let ip0 = pt(i, &sm_in);
-        let ip1 = pt(i + 1, &sm_in);
-        painter.line_segment([ip0, ip1], egui::Stroke::new(1.2, egui::Color32::from_rgba_unmultiplied(255, 255, 255, (70.0 * dim * alpha_scale) as u8)));
-    }
+    let red = egui::Color32::from_rgb(255, 59, 48);
+    painter.add(egui::Shape::line(pts.clone(), egui::Stroke::new(5.0, with_alpha(red, (55.0 * dim) as u8))));
+    painter.add(egui::Shape::line(pts, egui::Stroke::new(2.0, with_alpha(red, (255.0 * dim) as u8))));
 }
-
 
 pub(super) fn mixer_strip(ui: &mut egui::Ui, rect: egui::Rect, id: &str, label: &str, value: &mut f32, min: f32, max: f32, def: f32, left_kind: u8, left_on: bool) -> (bool, bool) {
     let mut changed = false;
     let mut left_clicked = false;
     let left_w = if left_kind == 0 { 34.0 } else { 58.0 };
     let painter = ui.painter();
-    painter.rect_filled(rect, 17.0, rgba(255, 255, 255, 10));
-    painter.rect_stroke(rect, 17.0, egui::Stroke::new(1.0, rgba(255, 255, 255, 12)), egui::StrokeKind::Inside);
+    painter.rect_filled(rect, 6.0, egui::Color32::from_rgba_unmultiplied(10, 10, 14, 210));
+    painter.rect_stroke(rect, 6.0, egui::Stroke::new(1.0, egui::Color32::from_rgb(44, 44, 53)), egui::StrokeKind::Inside);
     let span = (max - min).max(0.001);
     let frac = ((*value - min) / span).clamp(0.0, 1.0);
     let fill_w = rect.width() * frac;
-    if fill_w > 18.0 {
+    if fill_w > 6.0 {
         let frect = egui::Rect::from_min_max(rect.min, egui::pos2(rect.left() + fill_w, rect.bottom()));
-        painter.with_clip_rect(rect).rect_filled(frect, 17.0, rgba(255, 255, 255, 38));
+        let clip_painter = painter.with_clip_rect(rect);
+        rounded_gradient(&clip_painter, frect, 6.0, egui::Color32::from_rgb(94, 17, 21), egui::Color32::from_rgb(255, 59, 48));
+        painter.rect_stroke(rect, 6.0, egui::Stroke::new(1.0, egui::Color32::from_rgb(44, 44, 53)), egui::StrokeKind::Inside);
     }
     let cy = rect.center().y;
     let left_rect = egui::Rect::from_min_size(egui::pos2(rect.left() + 5.0, cy - 12.0), egui::vec2(left_w, 24.0));
@@ -212,14 +213,18 @@ pub(super) fn mixer_strip(ui: &mut egui::Ui, rect: egui::Rect, id: &str, label: 
             painter.line_segment([left_rect.center() + egui::vec2(-8.0, 8.0), left_rect.center() + egui::vec2(9.0, -8.0)], egui::Stroke::new(1.5, col));
         }
     } else {
-        let (pill_fill, pill_stroke, pill_text) = if left_kind == 2 {
-            (rgba(255, 90, 90, 40), egui::Color32::from_rgb(255, 90, 90), egui::Color32::from_rgb(255, 158, 158))
+        let (pill_fill, pill_stroke, pill_text) = if left_kind == 2 && left_on {
+            (rgba(229, 57, 53, 235), egui::Color32::from_rgb(255, 59, 48), egui::Color32::WHITE)
+        } else if left_kind == 2 && lresp.hovered() {
+            (egui::Color32::from_rgb(34, 34, 42), egui::Color32::from_rgb(69, 69, 82), C_SOFT)
+        } else if left_kind == 2 {
+            (egui::Color32::from_rgb(26, 26, 32), egui::Color32::from_rgb(44, 44, 53), C_MUTED)
         } else if left_on {
-            (rgba(94, 158, 255, 46), egui::Color32::from_rgb(94, 158, 255), egui::Color32::from_rgb(168, 203, 255))
+            (egui::Color32::from_rgb(58, 18, 22), egui::Color32::from_rgb(229, 57, 53), C_WHITE)
         } else if lresp.hovered() {
-            (rgba(255, 255, 255, 26), rgba(255, 255, 255, 60), C_MUTED)
+            (egui::Color32::from_rgb(34, 34, 42), egui::Color32::from_rgb(69, 69, 82), C_MUTED)
         } else {
-            (rgba(255, 255, 255, 13), rgba(255, 255, 255, 30), C_MUTED)
+            (egui::Color32::from_rgb(26, 26, 32), egui::Color32::from_rgb(44, 44, 53), C_MUTED)
         };
         painter.rect_filled(left_rect, 8.0, pill_fill);
         painter.rect_stroke(left_rect, 8.0, egui::Stroke::new(1.0, pill_stroke), egui::StrokeKind::Inside);
@@ -266,7 +271,6 @@ pub(super) fn mixer_strip(ui: &mut egui::Ui, rect: egui::Rect, id: &str, label: 
     let lp = ui.painter();
     lp.with_clip_rect(main_rect).text(egui::pos2(main_left + 2.0, cy), egui::Align2::LEFT_CENTER, label, egui::FontId::proportional(12.0), C_WHITE);
     lp.text(egui::pos2(rect.right() - 12.0, cy), egui::Align2::RIGHT_CENTER, format!("{value:+.1} дБ"), egui::FontId::monospace(12.0), C_WHITE);
-    if resp.hovered() { resp.on_hover_text(format!("{label}: {value:+.1} дБ · тянется мышью · Ctrl+колесо · двойной клик — сброс")); }
     (changed, left_clicked)
 }
 
