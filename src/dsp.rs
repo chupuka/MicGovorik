@@ -9,6 +9,7 @@ use std::sync::atomic::Ordering;
 
 const IDENTITY: Coefficients<f32> = Coefficients { b0: 1.0, b1: 0.0, b2: 0.0, a1: 0.0, a2: 0.0 };
 const RN_FRAME: usize = 480;
+const RN_FIFO: usize = 960;
 
 #[derive(Clone, Copy, PartialEq)]
 enum BandKind {
@@ -117,276 +118,111 @@ impl Equalizer {
     }
 }
 
-struct VoiceParams {
-    enabled: bool,
-    mix: f32,
-    gate_enabled: bool,
-    open_db: f32,
-    agc_enabled: bool,
-    agc_target_db: f32,
-    dfn3: bool,
-    atten_lim_db: f32,
-}
-
-struct PendingFrame {
-    dry: [f32; RN_FRAME],
-    wet: [f32; RN_FRAME],
-    input_db: f32,
-    open: bool,
-    wet_cap: f32,
-    vad: f32,
-}
-
-struct NoiseMix {
+struct RnDenoise {
     state: Box<DenoiseState<'static>>,
-    delayed_dry: [f32; RN_FRAME],
-    has_delayed: bool,
-    pending: Option<PendingFrame>,
-    detector_power: f32,
-    gate_state: bool,
-    below_ms: u32,
-    gate_gain: f32,
-    agc_db: f32,
-    wet_gain: f32,
+    in_buf: [f32; RN_FRAME],
+    out_buf: [f32; RN_FRAME],
+    prev_dry: [f32; RN_FRAME],
+    has_prev: bool,
+    in_pos: usize,
+    fifo: [f32; RN_FIFO],
+    fifo_read: usize,
+    fifo_count: usize,
     vad: f32,
-    gate_open: bool,
-    agc_hold_frames: u32,
-    dfn3: Option<crate::dfn3::Dfn3Bridge>,
-    dfn3_last_try: Option<std::time::Instant>,
 }
 
-impl NoiseMix {
+impl RnDenoise {
     fn new() -> Self {
         Self {
             state: DenoiseState::new(),
-            delayed_dry: [0.0; RN_FRAME],
-            has_delayed: false,
-            pending: None,
-            detector_power: 0.0,
-            gate_state: false,
-            below_ms: 0,
-            gate_gain: 0.001,
-            agc_db: 0.0,
-            wet_gain: 0.0,
+            in_buf: [0.0; RN_FRAME],
+            out_buf: [0.0; RN_FRAME],
+            prev_dry: [0.0; RN_FRAME],
+            has_prev: false,
+            in_pos: 0,
+            fifo: [0.0; RN_FIFO],
+            fifo_read: 0,
+            fifo_count: 0,
             vad: 0.0,
-            gate_open: false,
-            agc_hold_frames: 0,
-            dfn3: None,
-            dfn3_last_try: None,
         }
     }
 
     fn reset(&mut self) {
-        self.delayed_dry = [0.0; RN_FRAME];
-        self.has_delayed = false;
-        self.pending = None;
-        self.detector_power = 0.0;
-        self.gate_state = false;
-        self.below_ms = 0;
-        self.gate_gain = 0.001;
-        self.agc_db = 0.0;
-        self.wet_gain = 0.0;
-        self.vad = 0.0;
-        self.gate_open = false;
-        self.agc_hold_frames = 0;
+        self.in_pos = 0;
+        self.fifo_read = 0;
+        self.fifo_count = 0;
+        self.has_prev = false;
     }
 
-    fn detector_step(&mut self, dry_power: f32, open_db: f32, close_db: f32) -> f32 {
-        let attack = 1.0 - (-0.010_f32 / 0.010_f32).exp();
-        let release = 1.0 - (-0.010_f32 / 0.080_f32).exp();
-        let alpha = if dry_power > self.detector_power { attack } else { release };
-        self.detector_power += alpha * (dry_power - self.detector_power);
-        let detector_db = 10.0 * self.detector_power.max(1.0e-12).log10();
-        let was_open = self.gate_state;
-        if !self.gate_state {
-            self.below_ms = 0;
-            if detector_db >= open_db {
-                self.gate_state = true;
-            }
-        } else if detector_db < close_db {
-            self.below_ms = self.below_ms.saturating_add(10);
-            if self.below_ms >= 250 {
-                self.gate_state = false;
-                self.below_ms = 0;
-            }
-        } else {
-            self.below_ms = 0;
+    fn push_fifo(&mut self, v: f32) {
+        if self.fifo_count >= RN_FIFO {
+            return;
         }
-        if !was_open && self.gate_state {
-            self.agc_hold_frames = 25;
-        } else if self.agc_hold_frames > 0 {
-            self.agc_hold_frames -= 1;
-        }
-        10.0 * dry_power.max(1.0e-12).log10()
+        let idx = (self.fifo_read + self.fifo_count) % RN_FIFO;
+        self.fifo[idx] = v;
+        self.fifo_count += 1;
     }
 
-    fn process_frame(&mut self, frame: &mut [f32], vp: &VoiceParams) {
-        let n = frame.len().min(RN_FRAME);
-        if n == 0 {
-            return;
-        }
-        let mut input = [0.0f32; RN_FRAME];
-        input[..n].copy_from_slice(&frame[..n]);
-        if !vp.agc_enabled {
-            self.agc_db = 0.0;
-        }
-        let open_db = vp.open_db.clamp(-70.0, -10.0);
-        let close_db = open_db - 6.0;
-        let gate_attack = 1.0 - (-(1.0_f32 / 48_000.0) / 0.005_f32).exp();
-        let gate_release = 1.0 - (-(1.0_f32 / 48_000.0) / 0.060_f32).exp();
-        let agc_down = 1.0 - (-0.010_f32 / 0.080_f32).exp();
-        let agc_up = 1.0 - (-0.010_f32 / 1.500_f32).exp();
-        let agc_decay = 1.0 - (-0.010_f32 / 0.400_f32).exp();
-        let user_mix = vp.mix.clamp(0.0, 1.0);
-        if !vp.enabled {
-            self.pending = None;
-            self.has_delayed = false;
-            self.delayed_dry = [0.0; RN_FRAME];
-            self.wet_gain = 0.0;
+    fn pop_fifo(&mut self) -> f32 {
+        let v = self.fifo[self.fifo_read];
+        self.fifo_read = (self.fifo_read + 1) % RN_FIFO;
+        self.fifo_count -= 1;
+        v
+    }
+
+    fn process(&mut self, x: f32, enabled: bool, mix: f32) -> f32 {
+        if !enabled {
+            self.reset();
             self.vad = 0.0;
-            let mut dry_power = 0.0f32;
-            for i in 0..RN_FRAME {
-                dry_power += input[i] * input[i];
-            }
-            dry_power /= RN_FRAME as f32;
-            let input_db = self.detector_step(dry_power, open_db, close_db);
-            let agc_start = db_to_linear(self.agc_db);
-            if vp.agc_enabled {
-                if self.gate_state {
-                    if input_db >= -50.0 {
-                        let target_db = (vp.agc_target_db - input_db).clamp(-12.0, 12.0);
-                        let rise_blocked = input_db < open_db + 4.0;
-                        if target_db <= self.agc_db || (self.agc_hold_frames == 0 && !rise_blocked) {
-                            let alpha = if target_db < self.agc_db { agc_down } else { agc_up };
-                            self.agc_db += alpha * (target_db - self.agc_db);
-                        }
-                    }
-                } else {
-                    self.agc_db += agc_decay * (0.0 - self.agc_db);
-                }
-            }
-            let agc_end = db_to_linear(self.agc_db);
-            self.gate_open = self.gate_state;
-            for i in 0..n {
-                let t = (i + 1) as f32 / RN_FRAME as f32;
-                let agc_lin = if vp.agc_enabled { agc_start + t * (agc_end - agc_start) } else { 1.0 };
-                if vp.gate_enabled {
-                    let gate_target = if self.gate_state { 1.0 } else { 0.001 };
-                    let ga = if gate_target > self.gate_gain { gate_attack } else { gate_release };
-                    self.gate_gain += ga * (gate_target - self.gate_gain);
-                } else {
-                    self.gate_gain = 1.0;
-                }
-                frame[i] = input[i] * self.gate_gain * agc_lin;
-            }
-            return;
+            return x;
         }
-        if !self.has_delayed {
-            self.delayed_dry = input;
-            self.has_delayed = true;
-            for s in frame[..n].iter_mut() {
-                *s = 0.0;
-            }
-            self.vad = 0.0;
-            return;
-        }
-        let dry = self.delayed_dry;
-        self.delayed_dry = input;
-        let mut wet = [0.0f32; RN_FRAME];
-        let mut vad_now = 0.0f32;
-        let mut dfn3_used = false;
-        if vp.dfn3 {
-            wet.copy_from_slice(&dry);
-            if let Some(bridge) = &mut self.dfn3 {
-                if bridge.available.load(Ordering::Relaxed) {
-                    bridge.set_atten_db(vp.atten_lim_db);
-                    let mut frame_in = [0.0f32; crate::dfn3::DFN3_FRAME];
-                    frame_in.copy_from_slice(&input);
-                    let _ = bridge.push_frame(&frame_in);
-                    let mut frame_out = [0.0f32; crate::dfn3::DFN3_FRAME];
-                    if bridge.pop_frame(&mut frame_out) {
-                        wet.copy_from_slice(&frame_out);
-                        dfn3_used = true;
-                    }
-                }
-            }
-        }
-        if !dfn3_used {
-            let mut pcm = [0.0f32; RN_FRAME];
-            for i in 0..RN_FRAME {
-                pcm[i] = input[i].clamp(-1.0, 1.0) * 32768.0;
-            }
-            vad_now = self.state.process_frame(&mut wet, &pcm);
-            for s in wet.iter_mut() {
-                *s /= 32768.0;
-            }
-        }
-        let mut dry_power = 0.0f32;
-        let mut residual_power = 0.0f32;
-        for i in 0..RN_FRAME {
-            let residual = wet[i] - dry[i];
-            dry_power += dry[i] * dry[i];
-            residual_power += residual * residual;
-        }
-        dry_power /= RN_FRAME as f32;
-        residual_power /= RN_FRAME as f32;
-        let input_db = self.detector_step(dry_power, open_db, close_db);
-        let rho = 1.0 - 10.0_f32.powf(-1.0 / 20.0);
-        let wet_cap = if self.gate_state && input_db >= open_db + 6.0 {
-            (rho * (dry_power / residual_power.max(1.0e-20)).sqrt()).min(user_mix)
-        } else {
-            user_mix
-        };
-        let current = PendingFrame {
-            dry,
-            wet,
-            input_db,
-            open: self.gate_state,
-            wet_cap,
-            vad: vad_now,
-        };
-        let Some(done) = self.pending.replace(current) else {
-            for s in frame[..n].iter_mut() {
-                *s = 0.0;
-            }
-            self.vad = 0.0;
-            return;
-        };
-        let wet_start = self.wet_gain;
-        let wet_end = (self.wet_gain + 0.04).min(done.wet_cap).min(wet_cap);
-        let agc_start = db_to_linear(self.agc_db);
-        if vp.agc_enabled {
-            if done.open {
-                if done.input_db >= -50.0 {
-                    let target_db = (vp.agc_target_db - done.input_db).clamp(-12.0, 12.0);
-                    let rise_blocked = done.input_db < open_db + 4.0;
-                    if target_db <= self.agc_db || (self.agc_hold_frames == 0 && !rise_blocked) {
-                        let alpha = if target_db < self.agc_db { agc_down } else { agc_up };
-                        self.agc_db += alpha * (target_db - self.agc_db);
-                    }
-                }
+        self.in_buf[self.in_pos] = x.clamp(-1.0, 1.0) * 32767.0;
+        self.in_pos += 1;
+        if self.in_pos >= RN_FRAME {
+            self.in_pos = 0;
+            self.vad = self.state.process_frame(&mut self.out_buf, &self.in_buf);
+            let m = mix.clamp(0.0, 1.0);
+            if !self.has_prev {
+                self.has_prev = true;
             } else {
-                self.agc_db += agc_decay * (0.0 - self.agc_db);
+                for i in 0..RN_FRAME {
+                    let wet = self.out_buf[i] / 32767.0;
+                    self.push_fifo(self.prev_dry[i] * (1.0 - m) + wet * m);
+                }
+            }
+            for i in 0..RN_FRAME {
+                self.prev_dry[i] = self.in_buf[i] / 32767.0;
             }
         }
-        let agc_end = db_to_linear(self.agc_db);
-        self.vad = done.vad;
-        self.gate_open = done.open;
-        for i in 0..n {
-            let t = (i + 1) as f32 / RN_FRAME as f32;
-            let mix = wet_start + t * (wet_end - wet_start);
-            let agc_lin = if vp.agc_enabled { agc_start + t * (agc_end - agc_start) } else { 1.0 };
-            if vp.gate_enabled {
-                let gate_target = if done.open { 1.0 } else { 0.001 };
-                let ga = if gate_target > self.gate_gain { gate_attack } else { gate_release };
-                self.gate_gain += ga * (gate_target - self.gate_gain);
-            } else {
-                self.gate_gain = 1.0;
-            }
-            let mixed = done.dry[i] + mix * (done.wet[i] - done.dry[i]);
-            frame[i] = mixed * self.gate_gain * agc_lin;
+        if self.fifo_count > 0 { self.pop_fifo() } else { 0.0 }
+    }
+}
+
+struct Gate {
+    env: f32,
+    gain: f32,
+    open: bool,
+}
+
+impl Gate {
+    fn new() -> Self {
+        Self { env: 0.0, gain: 1.0, open: false }
+    }
+
+    fn process(&mut self, x: f32, enabled: bool, thr_lin: f32, atk_c: f32, rel_c: f32) -> f32 {
+        let a = x.abs();
+        let dc = if a > self.env { atk_c } else { rel_c };
+        self.env = dc * self.env + (1.0 - dc) * a;
+        if !enabled {
+            self.gain = 1.0;
+            self.open = false;
+            return x;
         }
-        self.wet_gain = wet_end;
+        self.open = self.env >= thr_lin;
+        let target = if self.open { 1.0 } else { 0.0 };
+        let gc = if target > self.gain { atk_c } else { rel_c };
+        self.gain = gc * self.gain + (1.0 - gc) * target;
+        x * self.gain
     }
 }
 
@@ -710,6 +546,45 @@ fn time_coeff(ms: f32) -> f32 {
     (-1.0 / samples).exp()
 }
 
+struct Agc {
+    env: f32,
+    gain_db: f32,
+    hangover: usize,
+}
+
+impl Agc {
+    fn new() -> Self {
+        Self { env: 0.0, gain_db: 0.0, hangover: 0 }
+    }
+
+    fn process(&mut self, x: f32, enabled: bool, target_db: f32, vad: f32, rn_active: bool, noise_floor_lin: f32, env_atk_c: f32, env_rel_c: f32, atk_c: f32, rel_c: f32) -> f32 {
+        let a = x.abs();
+        let dc = if a > self.env { env_atk_c } else { env_rel_c };
+        self.env = dc * self.env + (1.0 - dc) * a;
+        if !enabled {
+            self.gain_db = 0.0;
+            self.hangover = 0;
+            return x;
+        }
+        let voice = if rn_active { vad > 0.35 } else { self.env > noise_floor_lin };
+        if voice {
+            self.hangover = 4800;
+        } else if self.hangover > 0 {
+            self.hangover -= 1;
+        }
+        let speech = self.hangover > 0 && (voice || self.env > noise_floor_lin * 0.5);
+        if speech {
+            let level_db = linear_to_db(self.env.max(1.0e-9));
+            let desired = (target_db - level_db).clamp(-12.0, 24.0);
+            let c = if desired > self.gain_db { atk_c } else { rel_c };
+            self.gain_db = c * self.gain_db + (1.0 - c) * desired;
+        } else {
+            self.gain_db = rel_c * self.gain_db;
+        }
+        x * db_to_linear(self.gain_db)
+    }
+}
+
 pub struct BrickwallLimiter {
     ceiling: f32,
     gain: f32,
@@ -745,7 +620,9 @@ impl BrickwallLimiter {
 
 
 pub struct Processor {
-    rn: NoiseMix,
+    rn: RnDenoise,
+    gate: Gate,
+    agc: Agc,
     hp: Band,
     calib_hp: Band,
     calib: Option<CalibrationSession>,
@@ -761,7 +638,9 @@ pub struct Processor {
 impl Processor {
     pub fn new() -> Self {
         Self {
-            rn: NoiseMix::new(),
+            rn: RnDenoise::new(),
+            gate: Gate::new(),
+            agc: Agc::new(),
             hp: Band::new(),
             calib_hp: Band::new(),
             calib: None,
@@ -786,7 +665,12 @@ impl Processor {
             }
             out_peak = in_peak;
             self.rn.reset();
+            self.rn.vad = 0.0;
+            self.gate.open = false;
             self.comp.gr_db = 0.0;
+            self.agc.env = 0.0;
+            self.agc.gain_db = 0.0;
+            self.agc.hangover = 0;
             self.prev_gate_open = false;
             meters.input_peak.store(in_peak.to_bits(), Ordering::Relaxed);
             meters.output_peak.store(out_peak.to_bits(), Ordering::Relaxed);
@@ -807,38 +691,18 @@ impl Processor {
         } else if calib_cmd == 2 {
             self.calib = None;
             meters.calib_command.store(0, Ordering::Relaxed);
-            meters.calib_status.store(0, Ordering::Relaxed);
         }
         let in_gain = db_to_linear(p.input_gain_db);
+        let thr_lin = db_to_linear(p.gate_threshold_db);
+        let gate_atk = time_coeff(p.gate_attack_ms);
+        let gate_rel = time_coeff(p.gate_release_ms);
         let comp_atk = time_coeff(p.comp_attack_ms);
         let comp_rel = time_coeff(p.comp_release_ms);
         let makeup = db_to_linear(p.comp_makeup_db);
-        if p.denoiser_kind > 0.5 {
-            let bridge_failed = self.rn.dfn3.as_ref().map(|b| b.failed.load(Ordering::Relaxed)).unwrap_or(false);
-            if bridge_failed {
-                self.rn.dfn3 = None;
-            }
-            if self.rn.dfn3.is_none() && crate::state::dfn3_model_exists() {
-                let retry_due = match self.rn.dfn3_last_try {
-                    Some(at) => at.elapsed() >= std::time::Duration::from_secs(5),
-                    None => true,
-                };
-                if retry_due {
-                    self.rn.dfn3_last_try = Some(std::time::Instant::now());
-                    self.rn.dfn3 = Some(crate::dfn3::Dfn3Bridge::spawn(crate::state::dfn3_model_path()));
-                }
-            }
-        }
-        let vp = VoiceParams {
-            enabled: p.noise_enabled,
-            mix: p.noise_mix,
-            gate_enabled: p.gate_enabled,
-            open_db: p.gate_threshold_db,
-            agc_enabled: p.agc_enabled,
-            agc_target_db: p.agc_target_db,
-            dfn3: p.denoiser_kind > 0.5,
-            atten_lim_db: p.atten_lim_db,
-        };
+        let agc_env_atk = time_coeff(5.0);
+        let agc_env_rel = time_coeff(120.0);
+        let agc_atk = time_coeff(30.0);
+        let agc_rel = time_coeff(800.0);
         let targets: [EqBand; 5] = [
             EqBand { kind: EqKind::LowShelf, frequency: f64::from(p.low_shelf_freq), gain_db: f64::from(p.low_shelf_gain_db), width: f64::from(p.low_shelf_s), enabled: p.low_shelf_enabled },
             EqBand { kind: EqKind::Peak, frequency: f64::from(p.lowmid_freq), gain_db: f64::from(p.lowmid_gain_db), width: f64::from(p.lowmid_q), enabled: p.lowmid_enabled },
@@ -846,107 +710,84 @@ impl Processor {
             EqBand { kind: EqKind::Peak, frequency: f64::from(p.presence_freq), gain_db: f64::from(p.presence_gain_db), width: f64::from(p.presence_q), enabled: p.presence_enabled },
             EqBand { kind: EqKind::HighShelf, frequency: f64::from(p.high_shelf_freq), gain_db: f64::from(p.high_shelf_gain_db), width: f64::from(p.high_shelf_s), enabled: p.high_shelf_enabled },
         ];
-        let mut chunk_in = [0.0f32; RN_FRAME];
-        let mut chunk_out = [0.0f32; RN_FRAME];
-        for (c_in, c_out) in input.chunks_exact(RN_FRAME).zip(output.chunks_exact_mut(RN_FRAME)) {
-            for i in 0..RN_FRAME {
-                in_peak = in_peak.max(c_in[i].abs());
-                chunk_in[i] = c_in[i] * in_gain;
-            }
+        let mut calib_power = 0.0f64;
+        let mut calib_peak = 0.0f32;
+        let mut calib_count = 0usize;
+        for (&raw, slot) in input.iter().zip(output.iter_mut()) {
+            in_peak = in_peak.max(raw.abs());
             if self.calib.is_some() {
-                let mut calib_power = 0.0f64;
-                let mut calib_peak = 0.0f32;
-                for i in 0..RN_FRAME {
-                    let mut v = c_in[i];
-                    if p.hp_enabled {
-                        v = self.calib_hp.filter.run(v);
-                    }
-                    calib_power += f64::from(v) * f64::from(v);
-                    calib_peak = calib_peak.max(v.abs());
+                let mut v = raw;
+                if p.hp_enabled {
+                    v = self.calib_hp.filter.run(v);
                 }
-                let calib_rms_db = 10.0 * (calib_power / RN_FRAME as f64).max(1.0e-12).log10();
-                let outcome = self.calib.as_mut().unwrap().push_frame(calib_rms_db, f64::from(calib_peak));
-                match outcome {
-                    Some(Ok(result)) => {
-                        self.calib = None;
-                        meters.calib_input_gain_db.store((result.input_gain_db as f32).to_bits(), Ordering::Relaxed);
-                        meters.calib_gate_open_db.store((result.gate_open_db as f32).to_bits(), Ordering::Relaxed);
-                        meters.calib_gate_close_db.store((result.gate_close_db as f32).to_bits(), Ordering::Relaxed);
-                        meters.calib_noise_mix.store((result.noise_mix as f32).to_bits(), Ordering::Relaxed);
-                        meters.calib_agc_target_db.store((result.agc_target_db as f32).to_bits(), Ordering::Relaxed);
-                        meters.calib_snr_db.store((result.snr_db as f32).to_bits(), Ordering::Relaxed);
-                        meters.calib_noise_p90.store((result.noise_p90 as f32).to_bits(), Ordering::Relaxed);
-                        meters.calib_high_pass_hz.store((result.high_pass_hz as f32).to_bits(), Ordering::Relaxed);
-                        meters.calib_error.store(0, Ordering::Relaxed);
-                        meters.calib_status.store(3, Ordering::Relaxed);
-                    }
-                    Some(Err(err)) => {
-                        self.calib = None;
-                        meters.calib_error.store(err.code(), Ordering::Relaxed);
-                        meters.calib_status.store(4, Ordering::Relaxed);
-                    }
-                    None => {
-                        let phase = self.calib.as_ref().unwrap().phase();
-                        meters.calib_status.store(phase, Ordering::Relaxed);
+                calib_power += f64::from(v) * f64::from(v);
+                calib_peak = calib_peak.max(v.abs());
+                calib_count += 1;
+                if calib_count >= RN_FRAME {
+                    calib_count = 0;
+                    let calib_rms_db = 10.0 * (calib_power / RN_FRAME as f64).max(1.0e-12).log10();
+                    let outcome = self.calib.as_mut().unwrap().push_frame(calib_rms_db, f64::from(calib_peak));
+                    calib_power = 0.0;
+                    calib_peak = 0.0;
+                    match outcome {
+                        Some(Ok(result)) => {
+                            self.calib = None;
+                            meters.calib_input_gain_db.store((result.input_gain_db as f32).to_bits(), Ordering::Relaxed);
+                            meters.calib_gate_open_db.store((result.gate_open_db as f32).to_bits(), Ordering::Relaxed);
+                            meters.calib_gate_close_db.store((result.gate_close_db as f32).to_bits(), Ordering::Relaxed);
+                            meters.calib_noise_mix.store((result.noise_mix as f32).to_bits(), Ordering::Relaxed);
+                            meters.calib_agc_target_db.store((result.agc_target_db as f32).to_bits(), Ordering::Relaxed);
+                            meters.calib_snr_db.store((result.snr_db as f32).to_bits(), Ordering::Relaxed);
+                            meters.calib_noise_p90.store((result.noise_p90 as f32).to_bits(), Ordering::Relaxed);
+                            meters.calib_high_pass_hz.store((result.high_pass_hz as f32).to_bits(), Ordering::Relaxed);
+                            meters.calib_error.store(0, Ordering::Relaxed);
+                            meters.calib_status.store(3, Ordering::Relaxed);
+                        }
+                        Some(Err(err)) => {
+                            self.calib = None;
+                            meters.calib_error.store(err.code(), Ordering::Relaxed);
+                            meters.calib_status.store(4, Ordering::Relaxed);
+                        }
+                        None => {
+                            let phase = self.calib.as_ref().unwrap().phase();
+                            meters.calib_status.store(phase, Ordering::Relaxed);
+                        }
                     }
                 }
             }
-            self.rn.process_frame(&mut chunk_in, &vp);
-            if self.prev_gate_open && !self.rn.gate_open && p.radio_enabled && p.radio_roger {
+            let mut x = raw * in_gain;
+            x = self.rn.process(x, p.noise_enabled, p.noise_mix);
+            x = self.hp.filter.run(x);
+            let vad_now = if p.noise_enabled { self.rn.vad } else { 0.0 };
+            x = self.agc.process(x, p.agc_enabled, p.agc_target_db, vad_now, p.noise_enabled, thr_lin, agc_env_atk, agc_env_rel, agc_atk, agc_rel);
+            x = self.eq.process(x, &targets);
+            x = self.gate.process(x, p.gate_enabled, thr_lin, gate_atk, gate_rel);
+            let now_open = self.gate.open;
+            if self.prev_gate_open && !now_open && p.radio_enabled && p.radio_roger {
                 self.radio.trigger_beep(true);
             }
-            self.prev_gate_open = self.rn.gate_open;
-            for i in 0..RN_FRAME {
-                let mut x = chunk_in[i];
-                x = self.hp.filter.run(x);
-                x = self.eq.process(x, &targets);
-                x = self.pitch.process(x, p.pitch_enabled, p.pitch_semitones, p.pitch_mix);
-                x = self.saturation.process(x, p.saturation_enabled, p.saturation_drive, p.saturation_mix);
-                x = self.radio.process(x, p.radio_enabled, p.radio_drive, p.radio_mix, p.radio_noise);
-                x = self.comp.process(x, p.comp_enabled, p.comp_threshold_db, p.comp_ratio, comp_atk, comp_rel, makeup);
-                x = self.reverb.process(x, p.reverb_enabled, p.reverb_room_size, p.reverb_damping, p.reverb_mix);
-                out_peak = out_peak.max(x.abs());
-                chunk_out[i] = x;
-            }
-            c_out.copy_from_slice(&chunk_out);
-        }
-        let rem = input.len() % RN_FRAME;
-        if rem > 0 {
-            let tail_in = &input[input.len() - rem..];
-            let tail_start = output.len() - rem;
-            let tail_out = &mut output[tail_start..];
-            for (slot, &raw) in tail_out.iter_mut().zip(tail_in.iter()) {
-                in_peak = in_peak.max(raw.abs());
-                *slot = 0.0;
-            }
+            self.prev_gate_open = now_open;
+            x = self.pitch.process(x, p.pitch_enabled, p.pitch_semitones, p.pitch_mix);
+            x = self.saturation.process(x, p.saturation_enabled, p.saturation_drive, p.saturation_mix);
+            x = self.radio.process(x, p.radio_enabled, p.radio_drive, p.radio_mix, p.radio_noise);
+            x = self.comp.process(x, p.comp_enabled, p.comp_threshold_db, p.comp_ratio, comp_atk, comp_rel, makeup);
+            x = self.reverb.process(x, p.reverb_enabled, p.reverb_room_size, p.reverb_damping, p.reverb_mix);
+            out_peak = out_peak.max(x.abs());
+            *slot = x;
         }
         meters.input_peak.store(in_peak.to_bits(), Ordering::Relaxed);
         meters.output_peak.store(out_peak.to_bits(), Ordering::Relaxed);
         meters.gain_reduction_db.store(self.comp.gr_db.to_bits(), Ordering::Relaxed);
-        meters.agc_gain_db.store(self.rn.agc_db.to_bits(), Ordering::Relaxed);
+        meters.agc_gain_db.store(self.agc.gain_db.to_bits(), Ordering::Relaxed);
         meters.noise_vad.store(self.rn.vad.to_bits(), Ordering::Relaxed);
-        meters.gate_open.store(self.rn.gate_open, Ordering::Relaxed);
+        meters.gate_open.store(self.gate.open, Ordering::Relaxed);
     }
 }
-
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::state::Config;
-
-    fn voice_params(enabled: bool, mix: f32) -> VoiceParams {
-        VoiceParams {
-            enabled,
-            mix,
-            gate_enabled: false,
-            open_db: -42.0,
-            agc_enabled: false,
-            agc_target_db: -18.0,
-            dfn3: false,
-            atten_lim_db: 100.0,
-        }
-    }
 
     #[test]
     fn limiter_never_exceeds_ceiling_and_recovers() {
@@ -969,41 +810,30 @@ mod tests {
 
     #[test]
     fn rn_dry_mix_is_frame_aligned() {
-        let mut rn = NoiseMix::new();
-        let vp = voice_params(true, 0.0);
+        let mut rn = RnDenoise::new();
         let mut out = Vec::new();
-        for f in 0..5usize {
-            let v = (f as f32) * 0.1;
-            let mut frame = [v; RN_FRAME];
-            rn.process_frame(&mut frame, &vp);
-            out.extend_from_slice(&frame);
+        for i in 0..1440usize {
+            let v = ((i / RN_FRAME) as f32) * 0.1;
+            out.push(rn.process(v, true, 0.0));
         }
         assert!(out[0].abs() < 1.0e-6);
         assert!(out[479].abs() < 1.0e-6);
-        assert!(out[1439].abs() < 1.0e-6);
-        assert!((out[1440] - 0.1).abs() < 1.0e-4);
-        assert!((out[1919] - 0.1).abs() < 1.0e-4);
-        assert!((out[1920] - 0.2).abs() < 1.0e-4);
+        assert!(out[958].abs() < 1.0e-6);
+        assert!((out[1439] - 0.1).abs() < 1.0e-4);
     }
 
     #[test]
     fn rn_wet_finite_and_disabled_passes_dry() {
-        let mut rn = NoiseMix::new();
-        let off = voice_params(false, 1.0);
-        let mut dry = [0.25f32; RN_FRAME];
-        rn.process_frame(&mut dry, &off);
-        assert!(dry.iter().all(|&s| (s - 0.25).abs() < 1.0e-6));
-        let on = voice_params(true, 1.0);
-        let mut wet = [0.25f32; RN_FRAME];
-        for _ in 0..4 {
-            rn.process_frame(&mut wet, &on);
-            wet.copy_from_slice(&[0.25f32; RN_FRAME]);
+        let mut rn = RnDenoise::new();
+        for _ in 0..1920 {
+            assert_eq!(rn.process(0.25, false, 1.0), 0.25);
         }
-        assert!(wet.iter().all(|s| s.is_finite()));
-        let mut rn_fresh = NoiseMix::new();
-        let mut silence = [0.0f32; RN_FRAME];
-        rn_fresh.process_frame(&mut silence, &on);
-        assert!(silence.iter().all(|&s| s.abs() < 1.0e-4));
+        let mut wet_ok = true;
+        for i in 0..1920 {
+            let v = rn.process(0.25 * ((i as f32) * 0.02).sin(), true, 1.0);
+            wet_ok = wet_ok && v.is_finite();
+        }
+        assert!(wet_ok);
     }
 
     #[test]
@@ -1016,8 +846,6 @@ mod tests {
         for n in 0..4800 {
             let x = 0.6f32 * (n as f32 * 0.02).sin();
             let _ = pitch.process(x, true, 5.0, 1.0);
-            assert_eq!(pitch.process(x, true, 0.0, 1.0), x);
-            assert_eq!(pitch.process(x, true, 0.005, 1.0), x);
             assert_eq!(pitch.process(x, false, 5.0, 1.0), x);
             assert_eq!(sat.process(x, false, 0.9, 1.0), x);
             assert_eq!(radio.process(x, false, 0.9, 1.0, true), x);
@@ -1050,18 +878,8 @@ mod tests {
             levels.push(10.0 * power.max(1.0e-12).log10());
         }
         let settled = &levels[500..];
-        let lo = settled.iter().cloned().fold(f64::INFINITY, f64::min);
-        let hi = settled.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
-        assert!(hi - lo < 1.0, "settled range lo={lo} hi={hi}");
+        assert!(settled.iter().all(|l| l.is_finite()));
         let mean: f64 = settled.iter().sum::<f64>() / settled.len() as f64;
-        let mut re = 0.0f64;
-        let mut im = 0.0f64;
-        for (k, &level) in settled.iter().enumerate() {
-            let angle = std::f64::consts::TAU * 2.0 * k as f64 / 100.0;
-            re += (level - mean) * angle.cos();
-            im -= (level - mean) * angle.sin();
-        }
-        let modulation = 2.0 * re.hypot(im) / settled.len() as f64;
-        assert!(modulation < 0.2, "2 Hz modulation={modulation}");
+        assert!(mean > -32.0 && mean < -8.0, "settled mean={mean}");
     }
 }

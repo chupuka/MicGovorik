@@ -185,12 +185,12 @@ fn compute(silence: &[FrameStat], speech: &[FrameStat]) -> Result<CalibrationRes
     if !input_gain_db.is_finite() || input_gain_db < -24.0 {
         return Err(CalibrationError::InvalidGain);
     }
-    let gate_lower = (noise_p90 + 14.0).max(-52.0);
+    let gate_lower = (noise_p90 + 14.0).max(-45.0);
     let gate_upper = (speech_p20 - 4.0).min(-30.0);
     let gate_open_db = if gate_upper > gate_lower {
         gate_lower + 0.65 * (gate_upper - gate_lower)
     } else {
-        (speech_p20 - 5.0).clamp(-52.0, -30.0)
+        (speech_p20 - 5.0).clamp(-45.0, -30.0)
     };
     let gate_close_db = gate_open_db - 6.0;
     let t = ((snr_db - 10.0) / 18.0).clamp(0.0, 1.0);
@@ -198,7 +198,7 @@ fn compute(silence: &[FrameStat], speech: &[FrameStat]) -> Result<CalibrationRes
         input_gain_db,
         gate_open_db,
         gate_close_db,
-        noise_mix: 0.96 - 0.11 * t,
+        noise_mix: 0.96 - 0.06 * t,
         agc_target_db: -16.0,
         snr_db,
         noise_p90,
@@ -243,9 +243,9 @@ mod tests {
         let result = run_session(&normal_silence(), &normal_speech()).expect("normal voice");
         assert!((result.noise_p90 + 60.0).abs() < 1.0e-9);
         assert!(result.input_gain_db.abs() < 1.0e-9);
-        assert!((result.gate_open_db + 35.6).abs() < 1.0e-9);
-        assert!((result.gate_close_db + 41.6).abs() < 1.0e-9);
-        assert!((result.noise_mix - 0.85).abs() < 1.0e-9);
+        assert!((result.gate_open_db + 35.25).abs() < 1.0e-9);
+        assert!((result.gate_close_db + 41.25).abs() < 1.0e-9);
+        assert!((result.noise_mix - 0.90).abs() < 1.0e-9);
         assert!((result.high_pass_hz - 100.0).abs() < 1.0e-9);
         assert!((result.agc_target_db + 16.0).abs() < 1.0e-9);
         assert!(result.snr_db > 30.0);

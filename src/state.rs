@@ -533,18 +533,6 @@ pub fn sounds_dir_path() -> PathBuf {
     app_data_dir().join("sounds")
 }
 
-pub fn dfn3_dir_path() -> PathBuf {
-    app_data_dir().join("models").join("dfn3")
-}
-
-pub fn dfn3_model_path() -> PathBuf {
-    dfn3_dir_path().join("DeepFilterNet3_onnx.tar.gz")
-}
-
-pub fn dfn3_model_exists() -> bool {
-    dfn3_model_path().is_file()
-}
-
 pub fn ensure_sounds_dir() -> std::io::Result<PathBuf> {
     let dir = sounds_dir_path();
     std::fs::create_dir_all(&dir)?;
@@ -657,22 +645,14 @@ fn load_f32(a: &AtomicU32) -> f32 {
     f32::from_bits(a.load(Ordering::Relaxed))
 }
 
-fn atten_lim_db_from_mix(mix: f32) -> f32 {
-    if mix >= 0.95 {
-        100.0
-    } else {
-        mix.clamp(0.0, 1.0) * 100.0
-    }
-}
-
 macro_rules! dsp_shared {
     (bools: [$($b:ident),+ $(,)?], floats: [$($f:ident),+ $(,)?], extra_bools: [$($xb:ident),+ $(,)?], extra_floats: [$($xf:ident),+ $(,)?]) => {
         #[derive(Clone, Copy, Debug)]
-        pub struct DspParams { $(pub $b: bool,)+ $(pub $f: f32,)+ pub atten_lim_db: f32, pub denoiser_kind: f32, }
-        pub struct SharedParams { $(pub $b: AtomicBool,)+ $(pub $xb: AtomicBool,)+ $(pub $f: AtomicU32,)+ $(pub $xf: AtomicU32,)+ pub atten_lim_db: AtomicU32, pub denoiser_kind: AtomicU32, }
+        pub struct DspParams { $(pub $b: bool,)+ $(pub $f: f32,)+ }
+        pub struct SharedParams { $(pub $b: AtomicBool,)+ $(pub $xb: AtomicBool,)+ $(pub $f: AtomicU32,)+ $(pub $xf: AtomicU32,)+ }
         impl SharedParams {
             pub fn new(config: &Config) -> Self {
-                let shared = Self { $($b: AtomicBool::new(false),)+ $($xb: AtomicBool::new(false),)+ $($f: AtomicU32::new(0),)+ $($xf: AtomicU32::new(0),)+ atten_lim_db: AtomicU32::new(0), denoiser_kind: AtomicU32::new(0), };
+                let shared = Self { $($b: AtomicBool::new(false),)+ $($xb: AtomicBool::new(false),)+ $($f: AtomicU32::new(0),)+ $($xf: AtomicU32::new(0),)+ };
                 shared.apply(config);
                 shared
             }
@@ -681,11 +661,9 @@ macro_rules! dsp_shared {
                 $(store_f32(&self.$f, c.$f);)+
                 $(self.$xb.store(c.$xb, Ordering::Relaxed);)+
                 $(store_f32(&self.$xf, c.$xf);)+
-                store_f32(&self.atten_lim_db, atten_lim_db_from_mix(c.noise_mix));
-                store_f32(&self.denoiser_kind, if c.denoiser == DenoiserKind::DeepFilter3 { 1.0 } else { 0.0 });
             }
             pub fn snapshot(&self) -> DspParams {
-                DspParams { $($b: self.$b.load(Ordering::Relaxed),)+ $($f: load_f32(&self.$f),)+ atten_lim_db: load_f32(&self.atten_lim_db), denoiser_kind: load_f32(&self.denoiser_kind), }
+                DspParams { $($b: self.$b.load(Ordering::Relaxed),)+ $($f: load_f32(&self.$f),)+ }
             }
         }
     };
@@ -693,7 +671,7 @@ macro_rules! dsp_shared {
 
 dsp_shared! {
     bools: [bypass, noise_enabled, hp_enabled, low_shelf_enabled, mid_enabled, high_shelf_enabled, gate_enabled, comp_enabled, agc_enabled, pitch_enabled, saturation_enabled, radio_enabled, radio_noise, radio_roger, reverb_enabled, lowmid_enabled, presence_enabled],
-    floats: [input_gain_db, noise_mix, hp_freq, low_shelf_gain_db, low_shelf_freq, low_shelf_s, mid_freq, mid_gain_db, mid_q, high_shelf_gain_db, high_shelf_freq, high_shelf_s, gate_threshold_db, comp_threshold_db, comp_ratio, comp_attack_ms, comp_release_ms, comp_makeup_db, agc_target_db, pitch_semitones, pitch_mix, saturation_drive, saturation_mix, radio_drive, radio_mix, reverb_room_size, reverb_damping, reverb_mix, lowmid_freq, lowmid_gain_db, lowmid_q, presence_freq, presence_gain_db, presence_q],
+    floats: [input_gain_db, noise_mix, hp_freq, low_shelf_gain_db, low_shelf_freq, low_shelf_s, mid_freq, mid_gain_db, mid_q, high_shelf_gain_db, high_shelf_freq, high_shelf_s, gate_threshold_db, gate_attack_ms, gate_release_ms, comp_threshold_db, comp_ratio, comp_attack_ms, comp_release_ms, comp_makeup_db, agc_target_db, pitch_semitones, pitch_mix, saturation_drive, saturation_mix, radio_drive, radio_mix, reverb_room_size, reverb_damping, reverb_mix, lowmid_freq, lowmid_gain_db, lowmid_q, presence_freq, presence_gain_db, presence_q],
     extra_bools: [monitor_enabled, voice_muted],
     extra_floats: [output_gain_db, monitor_gain_db]
 }
