@@ -1992,7 +1992,7 @@ dependencies = [
 
 [[package]]
 name = "micgovorik"
-version = "0.4.11"
+version = "0.4.12"
 dependencies = [
  "biquad",
  "cpal",
@@ -2010,6 +2010,7 @@ dependencies = [
  "symphonia",
  "tray-icon",
  "ureq",
+ "windows",
  "windows-sys 0.61.2",
  "winres",
 ]

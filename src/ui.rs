@@ -1970,6 +1970,9 @@ impl VoiceApp {
                 }
                 tip.push_str(&format!("\nDSP {}% · очередь {} мс", self.meters.dsp_load_percent() as u32, self.meters.in_fill_samples() / 48));
                 tip.push_str(&format!("\nRaw вход: пик {:.1} dB · RMS {:.1} dB", linear_to_db(self.meters.raw_input_peak().max(1.0e-6)), self.meters.raw_input_rms_db()));
+                if self.engine.main_output_mode != "—" {
+                    tip.push_str(&format!("\nВыход в Discord: {}", self.engine.main_output_mode));
+                }
                 let dropped = self.meters.dropped_main_blocks() + self.meters.dropped_monitor_blocks();
                 if dropped > 0 {
                     tip.push_str(&format!("\nПропущено блоков: {dropped}"));
