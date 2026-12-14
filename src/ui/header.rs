@@ -336,7 +336,19 @@ impl VoiceApp {
         });
         clipped_cell(ui, output_rect, "header_output", |child| {
             child.spacing_mut().button_padding = egui::vec2(3.0 * scale, 2.0);
-            if device_combo(child, "hdr_out_dev", &mut self.config.output_device, &self.output_devices, "VB-CABLE", "Выход: ", selector_width) {
+            let mut out_list: Vec<String> = self.output_devices.clone();
+            out_list.insert(0, crate::audio::VBAN_DISPLAY_NAME.to_string());
+            let mut out_display = if self.config.output_device.as_deref() == Some(crate::audio::VBAN_CONFIG_KEY) {
+                Some(crate::audio::VBAN_DISPLAY_NAME.to_string())
+            } else {
+                self.config.output_device.clone()
+            };
+            if device_combo(child, "hdr_out_dev", &mut out_display, &out_list, "VB-CABLE", "Выход: ", selector_width) {
+                if out_display.as_deref() == Some(crate::audio::VBAN_DISPLAY_NAME) {
+                    self.config.output_device = Some(crate::audio::VBAN_CONFIG_KEY.to_string());
+                } else {
+                    self.config.output_device = out_display;
+                }
                 dev_changed = true;
             }
         });

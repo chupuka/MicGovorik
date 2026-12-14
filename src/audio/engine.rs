@@ -37,6 +37,8 @@ pub struct AudioEngine {
     mon_blocked_same_ep: bool,
     excl_handle: Option<JoinHandle<()>>,
     excl_stop: Arc<AtomicBool>,
+    vban_handle: Option<JoinHandle<()>>,
+    vban_stop: Arc<AtomicBool>,
     pub main_output_mode: String,
     probe_prod: Option<HeapProd<f32>>,
     pub(super) probe_cons: Option<HeapCons<f32>>,
@@ -78,6 +80,8 @@ impl AudioEngine {
             mon_blocked_same_ep: false,
             excl_handle: None,
             excl_stop: Arc::new(AtomicBool::new(false)),
+            vban_handle: None,
+            vban_stop: Arc::new(AtomicBool::new(false)),
             main_output_mode: String::from("—"),
             probe_prod: None,
             probe_cons: None,
@@ -167,6 +171,32 @@ impl AudioEngine {
         let mut out_rate: u32 = SAMPLE_RATE;
         let mut exclusive_played = false;
         let mut out_note = String::new();
+        let mut vban_handled = false;
+        if super::vban::is_vban_output(output_name) {
+            vban_handled = true;
+            let vban_rb = HeapRb::<f32>::new(OUT_CAPACITY);
+            let (vban_prod, vban_cons) = vban_rb.split();
+            match super::vban::try_start(vban_cons, self.out_error.clone(), self.vban_stop.clone()) {
+                Ok((handle, rate, label)) => {
+                    prod_out = Some(vban_prod);
+                    out_rate = rate;
+                    exclusive_played = true;
+                    self.vban_handle = Some(handle);
+                    self.main_output_mode = String::from("VBAN -> Voicemeeter");
+                    out_note = format!(" · выход VBAN -> Voicemeeter ({label})");
+                }
+                Err(reason) => {
+                    errors.push(format!("Выход VBAN -> Voicemeeter: {reason}"));
+                    let sink_rb = HeapRb::<f32>::new(OUT_CAPACITY);
+                    let (p, c) = sink_rb.split();
+                    prod_out = Some(p);
+                    self.out_sink_cons = Some(c);
+                    self.main_output_mode = String::from("VBAN недоступен");
+                    out_note = format!(" · выход VBAN недоступен: {reason}");
+                }
+            }
+        }
+        if !vban_handled {
         match main_dev {
             Some(dev) => {
                 let dev_name = dev.to_string();
@@ -230,6 +260,7 @@ impl AudioEngine {
                 prod_out = Some(p);
                 self.out_sink_cons = Some(c);
             }
+        }
         }
         let monitor_wanted = self.shared.monitor_enabled.load(Ordering::Relaxed) || self.pad_control.as_ref().map(|c| c.pad_monitor()).unwrap_or(false);
         self.mon_blocked_same_ep = same_ep;
@@ -358,6 +389,7 @@ impl AudioEngine {
     fn stop_inner(&mut self) {
         self.running.store(false, Ordering::Relaxed);
         self.excl_stop.store(true, Ordering::Relaxed);
+        self.vban_stop.store(true, Ordering::Relaxed);
         self.streams.clear();
         if let Some(h) = self.dsp_handle.take() {
             let _ = h.join();
@@ -365,7 +397,11 @@ impl AudioEngine {
         if let Some(h) = self.excl_handle.take() {
             let _ = h.join();
         }
+        if let Some(h) = self.vban_handle.take() {
+            let _ = h.join();
+        }
         self.excl_stop = Arc::new(AtomicBool::new(false));
+        self.vban_stop = Arc::new(AtomicBool::new(false));
         if let Some(control) = &self.pad_control {
             control.detach();
         }

@@ -111,8 +111,9 @@ impl VoiceApp {
                 painter.text(trect.center(), egui::Align2::CENTER_CENTER, "+", egui::FontId::proportional(20.0), rgba(255, 255, 255, 18));
             } else {
                 let name_text = if snap.icon.is_empty() { format!("{} {}", idx + 1, snap.name) } else { format!("{} {}", snap.icon, snap.name) };
-                let wchars = ((tile_w - 16.0) / 6.2).max(6.0) as usize;
-                let nrect = egui::Rect::from_min_size(egui::pos2(trect.left() + 8.0, trect.top() + 5.0), egui::vec2(tile_w - 16.0, 15.0));
+                let name_w = (tile_w - 46.0).max(24.0);
+                let wchars = (name_w / 6.2).max(4.0) as usize;
+                let nrect = egui::Rect::from_min_size(egui::pos2(trect.left() + 8.0, trect.top() + 5.0), egui::vec2(name_w, 15.0));
                 painter.with_clip_rect(nrect).text(nrect.left_center(), egui::Align2::LEFT_CENTER, truncate_chars(&name_text, wchars), egui::FontId::proportional(11.5), C_TEXT);
                 if tile_h >= 54.0 {
                     let (status_text, status_color) = match &snap.status {
